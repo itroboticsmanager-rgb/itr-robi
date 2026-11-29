@@ -41,6 +41,7 @@ from .hardware.system import FakeSystemControls, SystemControls, make_system_con
 from .health.metrics import FrameStats, Metrics
 from .integration.crm import CrmClient
 from .integration.policy import UrlPolicy
+from .printers.manager import PrintersManager
 from .modes.info import InfoMode
 from .modes.mascot import MascotMode
 from .modes.qr import QrMode
@@ -215,6 +216,23 @@ class App:
                 token_url=config.crm.token_url,
                 secret_path=config.crm.secret_path,
                 on_signal=self._on_crm_signal,
+                on_event=self._on_crm_event,
+            )
+
+        # 3D-принтери (D-070): стійка — посередник між CRM і принтерами в
+        # шкільній мережі. Без CRM модуль безглуздий — і не створюється.
+        self.printers: PrintersManager | None = None
+        if config.printers.enabled and self.crm is not None:
+            crm = self.crm
+            self.printers = PrintersManager(
+                config_url=config.printers.url,
+                events_url=self._crm_api("/api/device/printers/events"),
+                secret=crm.read_secret,
+                send=crm.send,
+                link_connected=lambda: crm.status.connected,
+                cache_dir=config.printers.cache_dir,
+                refresh_s=config.printers.refresh_s,
+                camera_interval_s=config.printers.camera_interval_s,
             )
 
         # Налаштування стійки з CRM (D-068). Без збереженого набору діють
@@ -332,6 +350,15 @@ class App:
         """Сигнал із каналу CRM: лише будить потік налаштувань."""
         if event == "settings.changed":
             self._settings_wake.set()
+        elif event == "printers.changed" and self.printers is not None:
+            self.printers.wake_config()
+
+    def _on_crm_event(self, event: str, data: dict) -> None:
+        """Подія з даними з каналу CRM (не команда, без відповіді)."""
+        if event == "printers.viewers" and self.printers is not None:
+            count = data.get("count")
+            if isinstance(count, int) and not isinstance(count, bool):
+                self.printers.set_viewers(count)
 
     def _settings_forever(self) -> None:
         """Забирає набір із CRM і застосовує розклад.
@@ -503,6 +530,9 @@ class App:
 
         if self.crm is not None:
             self.crm.start()
+
+        if self.printers is not None:
+            self.printers.start()
 
         if self._banners is not None and self.config.banners.url:
             self._banner_thread = threading.Thread(
@@ -791,6 +821,8 @@ class App:
         self._settings_wake.set()
         self._banner_stop.set()
         self._content_stop.set()
+        if self.printers is not None:
+            self.printers.stop()
         if self._web is not None:
             self._web.stop()
             self._web = None
@@ -1005,6 +1037,15 @@ class App:
             self._screenshot_busy.set()
             threading.Thread(target=self._send_screenshot, name="robi-screenshot", daemon=True).start()
             return CommandResult(cmd.command_id, CommandStatus.ACCEPTED)
+        if cmd.kind is CommandKind.PRINTER:
+            # Принтер — не режим екрана: координатор і пріоритети тут ні до чого.
+            if self.printers is None:
+                return CommandResult(cmd.command_id, CommandStatus.REJECTED, "printers_disabled")
+            if cmd.expired():
+                return CommandResult(cmd.command_id, CommandStatus.REJECTED, "expired")
+            ok, reason = self.printers.command(cmd.payload)
+            status = CommandStatus.ACCEPTED if ok else CommandStatus.REJECTED
+            return CommandResult(cmd.command_id, status, reason)
         if cmd.kind is CommandKind.SET_MODE and cmd.payload.get("mode") == "info":
             node = str(cmd.payload.get("node", "")).strip()
             if node and (not self.content or node not in self.content.nodes):

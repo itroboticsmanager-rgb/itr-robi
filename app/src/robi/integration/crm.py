@@ -45,7 +45,11 @@ from ..events import Command, CommandKind, CommandResult, now
 
 #: Події, що не є командами: пристрій лише перепитує CRM, нічого не
 #: виконуючи з рук каналу. Тому й відповіді на них немає (D-068).
-SIGNALS = frozenset({"settings.changed"})
+SIGNALS = frozenset({"settings.changed", "printers.changed"})
+
+#: Події з даними, що теж не є командами: ws-server каже, скільки людей
+#: дивиться сторінку принтерів, — від цього залежить, чи знімати камеру (D-070).
+DATA_EVENTS = frozenset({"printers.viewers"})
 
 def _log(line: str) -> None:
     """Журнал зв'язку з CRM у stdout служби (C:/ROBI/logs/service.log).
@@ -82,10 +86,12 @@ class CrmClient:
         token_url: str = "",
         secret_path: str = "",
         on_signal: Callable[[str], None] | None = None,
+        on_event: Callable[[str, dict], None] | None = None,
     ) -> None:
         self._url = url.rstrip("/")
         #: Сигнали без відповіді (`settings.changed`): не команди, а «перепитай».
         self._on_signal = on_signal
+        self._on_event = on_event
         self._device_id = device_id
         self._device_no = device_no
         self._static_token = token
@@ -279,7 +285,7 @@ class CrmClient:
         await ws.send(json.dumps({
             "type": "device.hello",
             "device_id": self._device_id,
-            "capabilities": ["mascot", "qr", "restart", "screenshot"],
+            "capabilities": ["mascot", "qr", "restart", "screenshot", "printers"],
         }))
 
     async def _pump(self, ws) -> None:
@@ -332,6 +338,11 @@ class CrmClient:
         if event in SIGNALS:
             if self._on_signal is not None:
                 self._on_signal(event)
+            return None
+
+        if event in DATA_EVENTS:
+            if self._on_event is not None:
+                self._on_event(event, data)
             return None
 
         try:

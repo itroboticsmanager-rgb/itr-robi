@@ -170,6 +170,24 @@ class SettingsConfig:
 
 
 @dataclass(slots=True)
+class PrintersConfig:
+    """3D-принтери школи через стійку (`D-070`).
+
+    Вимкнено за замовчуванням: стійка без принтерів поруч не має стукати в
+    CRM по їхній список. Список (з кодами доступу) приходить із CRM за
+    секретом пристрою; `cache_dir` тримає останній вдалий, щоб після
+    перезапуску без мережі принтери однаково підключились.
+    """
+
+    enabled: bool = False
+    url: str = ""
+    cache_dir: str = ""
+    refresh_s: float = 300.0
+    #: Пауза між кадрами камери, поки сторінку CRM хтось дивиться.
+    camera_interval_s: float = 5.0
+
+
+@dataclass(slots=True)
 class WebConfig:
     """Локальна служба, з якої читає веб-інтерфейс.
 
@@ -214,6 +232,7 @@ class Config:
     content: ContentConfig = field(default_factory=ContentConfig)
     banners: BannersConfig = field(default_factory=BannersConfig)
     settings: SettingsConfig = field(default_factory=SettingsConfig)
+    printers: PrintersConfig = field(default_factory=PrintersConfig)
     web: WebConfig = field(default_factory=WebConfig)
     wifi_share: WifiShareConfig = field(default_factory=WifiShareConfig)
 
@@ -305,6 +324,15 @@ class Config:
             refresh_s=float(s.get("refresh_s", 300.0)),
         )
 
+        pr = raw.get("printers", {})
+        cfg.printers = PrintersConfig(
+            enabled=bool(pr.get("enabled", False)),
+            url=str(pr.get("url", "")),
+            cache_dir=str(pr.get("cache_dir", "")),
+            refresh_s=float(pr.get("refresh_s", 300.0)),
+            camera_interval_s=float(pr.get("camera_interval_s", 5.0)),
+        )
+
         w = raw.get("web", {})
         cfg.web = WebConfig(
             enabled=bool(w.get("enabled", False)),
@@ -334,6 +362,12 @@ class Config:
             raise ConfigError("некоректне вікно reconnect")
         if self.crm.device_no <= 0:
             raise ConfigError("crm.device_no має бути додатним")
+        if self.printers.enabled and not self.printers.url.startswith("https://"):
+            raise ConfigError("printers.url має бути https-адресою CRM")
+        if not 60 <= self.printers.refresh_s <= 3600:
+            raise ConfigError("printers.refresh_s поза діапазоном 60–3600")
+        if not 2 <= self.printers.camera_interval_s <= 120:
+            raise ConfigError("printers.camera_interval_s поза діапазоном 2–120")
         if self.features.voice:
             raise ConfigError("voice ще не реалізовано; лишайте features.voice = false")
         if self.features.scanner and not self.features.camera:

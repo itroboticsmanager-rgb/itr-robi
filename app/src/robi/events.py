@@ -113,6 +113,8 @@ class CommandKind(str, Enum):
     RESTART = "command.restart"
     #: Обслуговування з CRM: зняти екран і надіслати в CRM.
     SCREENSHOT = "command.screenshot"
+    #: 3D-принтер: пауза / продовжити / стоп / підсвітка (D-070).
+    PRINTER = "command.printer"
 
 
 @dataclass(frozen=True, slots=True)
