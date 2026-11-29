@@ -222,7 +222,7 @@ class PrintersManager:
         with runtime.lock:
             online = runtime.online
             state = bambu.state_of(runtime.report)
-            key = bambu.job_key(runtime.report)
+            key = runtime.tracker.current_key(runtime.report)
         if not online:
             return False, "printer_offline"
         reason = bambu.check_action(action, state)

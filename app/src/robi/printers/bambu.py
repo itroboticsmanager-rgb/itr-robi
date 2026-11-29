@@ -205,20 +205,54 @@ class JobTracker:
     terminal_keys: set[str] = field(default_factory=set)
     error_keys: set[str] = field(default_factory=set)
     stopped_key: str | None = None
+    #: Друк без жодного ідентифікатора з принтера (запущений з екрана чи
+    #: картки: ні `gcode_start_time`, ні `task_id`) — ключ і початок рахує
+    #: стійка від моменту, коли вперше побачила друк. Інакше повторний друк
+    #: того самого файлу злився б із попереднім і не дав би «завершено».
+    local_base: str | None = None
+    local_key: str | None = None
+    local_since: float | None = None
 
     def stopped_by_command(self, key: str) -> None:
         self.stopped_key = key
+
+    def current_key(self, report: dict) -> str:
+        """Ключ поточного друку так, як його бачать події (для «стоп із CRM»)."""
+        key = job_key(report)
+        if key.startswith("n|") and key == self.local_base and self.local_key:
+            return self.local_key
+        return key
+
+    def _effective(self, report: dict, state: str, now_s: float) -> tuple[str, float | None]:
+        """Ключ друку й момент його початку (з принтера або перший побачений)."""
+        key = job_key(report)
+        if not key.startswith("n|"):
+            return key, start_time(report)
+        if state in ACTIVE:
+            new_print = (
+                self.local_key is None
+                or self.local_base != key
+                or self.last_state in ("finish", "failed", "idle")
+            )
+            if new_print:
+                self.local_base = key
+                self.local_since = now_s
+                self.local_key = f"l{int(now_s)}|{key[2:]}"
+            return self.local_key or key, self.local_since
+        if state in ("finish", "failed") and self.local_base == key and self.local_key:
+            return self.local_key, self.local_since
+        # Кінцевий стан друку, якого стійка не бачила активним: початку не знаємо.
+        return key, None
 
     def update(self, report: dict, now_s: float | None = None) -> list[dict]:
         now_s = time.time() if now_s is None else now_s
         state = state_of(report)
         if state == "unknown":
             return []
-        key = job_key(report)
         first = not self.seen_any
         self.seen_any = True
         events: list[dict] = []
-        started = start_time(report)
+        key, started = self._effective(report, state, now_s)
         duration = round((now_s - started) / 60) if started else None
         if duration is not None and duration < 0:
             duration = None

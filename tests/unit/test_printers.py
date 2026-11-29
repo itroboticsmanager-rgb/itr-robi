@@ -211,6 +211,33 @@ def test_error_while_printing_reported_once_per_code():
     assert kinds(failed) == ["failed"]
 
 
+def test_print_without_ids_gets_own_key_and_duration():
+    # Друк із екрана принтера: ні часу старту, ні task_id — лише назва файлу.
+    bare = lambda state: {"gcode_state": state, "subtask_name": "robi.3mf", "task_id": "0"}
+    tracker = bambu.JobTracker()
+    first = tracker.update(bare("RUNNING"), 1000)
+    assert kinds(first) == ["started"]
+    done = tracker.update(bare("FINISH"), 1000 + 50 * 60)
+    assert kinds(done) == ["finished"] and done[0]["duration_min"] == 50
+    # Той самий файл ще раз — це новий друк, а не повтор події.
+    again = tracker.update(bare("RUNNING"), 5000)
+    assert kinds(again) == ["started"] and again[0]["job_key"] != first[0]["job_key"]
+    assert kinds(tracker.update(bare("FINISH"), 5000 + 600)) == ["finished"]
+
+
+def test_bare_finish_seen_after_restart_is_not_news():
+    tracker = bambu.JobTracker()
+    assert tracker.update({"gcode_state": "FINISH", "subtask_name": "robi"}, 1000) == []
+
+
+def test_stop_from_crm_on_bare_print_is_not_failure():
+    bare = lambda state: {"gcode_state": state, "subtask_name": "robi"}
+    tracker = bambu.JobTracker()
+    tracker.update(bare("RUNNING"), 1000)
+    tracker.stopped_by_command(tracker.current_key(bare("RUNNING")))
+    assert tracker.update(bare("FAILED"), 1300) == []
+
+
 # -- команди ---------------------------------------------------------------------------
 
 
