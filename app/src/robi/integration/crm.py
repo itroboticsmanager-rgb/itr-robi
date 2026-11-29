@@ -194,6 +194,20 @@ class CrmClient:
         self._token = token
         return True
 
+    def fresh_token(self) -> str:
+        """Свіжий короткий токен для HTTP-запитів до ws-server (файли принтерів).
+
+        Токен підключення живе хвилини, а з'єднання — годинами, тож для
+        окремого запиту береться новий обмін секрету. Порожньо — не вдалося.
+        """
+        if self._static_token:
+            return self._static_token
+        secret = self.read_secret()
+        if not secret:
+            return ""
+        token, _error = self._exchange(secret)
+        return token or ""
+
     def _exchange(self, secret: str) -> tuple[str | None, str]:
         """Синхронний обмін. Секрет іде в заголовку, не в адресі.
 

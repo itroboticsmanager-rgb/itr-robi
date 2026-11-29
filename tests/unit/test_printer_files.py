@@ -1,0 +1,298 @@
+"""Картки принтерів (D-070, етап 2): шляхи, список, мініатюри, команди, сервіс файлів.
+
+Справжньої картки тут немає: FTP підмінено фейком, а архів `.3mf` будується
+так само, як його пише Bambu, — з дескрипторами даних і нулями в заголовках
+(zipfile робить так само, коли пише в потік без перемотування).
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+from datetime import datetime
+
+import pytest
+
+from robi.printers.files import FileTarget, FilesService, files_base_from_ws
+from robi.printers.sdcard import (
+    Entry,
+    SdError,
+    ZipStreamScanner,
+    parse_list_line,
+    print_command,
+    safe_name,
+    safe_path,
+    stream_thumbnail,
+    timelapse_thumb_path,
+)
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40 + b"IEND\xaeB`\x82"
+
+
+class _Unseekable(io.RawIOBase):
+    """Потік без перемотування — тоді zipfile пише дескриптори, як Bambu."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data) -> int:  # noqa: ANN001
+        self.buf.extend(data)
+        return len(data)
+
+
+def bambu_3mf(plates: int = 1, gcode_size: int = 200_000) -> bytes:
+    out = _Unseekable()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr(zipfile.ZipInfo("[Content_Types].xml"), "<Types/>" * 20, compress_type=zipfile.ZIP_DEFLATED)
+        for n in range(1, plates + 1):
+            z.writestr(zipfile.ZipInfo(f"Metadata/plate_{n}.png"), PNG + bytes([n]) * 0, compress_type=zipfile.ZIP_STORED)
+            z.writestr(zipfile.ZipInfo(f"Metadata/plate_{n}_small.png"), PNG, compress_type=zipfile.ZIP_STORED)
+        z.writestr(zipfile.ZipInfo("3D/3dmodel.model"), "x" * 5000, compress_type=zipfile.ZIP_DEFLATED)
+        for n in range(1, plates + 1):
+            z.writestr(zipfile.ZipInfo(f"Metadata/plate_{n}.gcode"), "G1 X0\n" * (gcode_size // 6), compress_type=zipfile.ZIP_DEFLATED)
+    return bytes(out.buf)
+
+
+# -- шляхи ------------------------------------------------------------------------------
+
+
+def test_safe_path_allows_only_user_folders():
+    assert safe_path("/cache/robi.3mf") == "/cache/robi.3mf"
+    assert safe_path("/model/a.gcode.3mf") == "/model/a.gcode.3mf"
+    assert safe_path("/Tiny.gcode.3mf") == "/Tiny.gcode.3mf"
+    assert safe_path("/", directory=True) == "/"
+    assert safe_path("/timelapse", directory=True) == "/timelapse"
+    for bad in ("/logger/x.log", "/cache/../ipcam/x", "/cache/sub/x.3mf", "cache/x", "/cache", "/cache/a\x00b", "/ipcam", "/verify_job"):
+        with pytest.raises(SdError):
+            safe_path(bad)
+    with pytest.raises(SdError):
+        safe_path("/logger", directory=True)
+
+
+def test_safe_name_only_printable_files():
+    assert safe_name(" Робі.3mf ") == "Робі.3mf"
+    for bad in ("../x.3mf", "a/b.3mf", "virus.exe", "", ".", "x\x01.3mf"):
+        with pytest.raises(SdError):
+            safe_name(bad)
+
+
+# -- список ------------------------------------------------------------------------------
+
+
+def test_list_line_parsing_with_and_without_year():
+    now = datetime(2026, 11, 29, 14, 0)
+    e = parse_list_line("-rw-rw-rw-   1 root  root     1024905 Jul 24 13:50 SpeedBoat Race.gcode", now)
+    assert e == Entry("SpeedBoat Race.gcode", False, 1024905, "2026-07-24T13:50")
+    old = parse_list_line("-rw-rw-rw-   1 root  root  9896540 Apr 04 2025 video_2025-04-04.avi", now)
+    assert old.mtime == "2025-04-04T00:00"
+    # Місяць «з майбутнього» без року — це торік.
+    dec = parse_list_line("-rw-rw-rw- 1 root root 5 Dec 20 10:00 a.3mf", now)
+    assert dec.mtime.startswith("2025-12-20")
+    d = parse_list_line("drw-rw-rw-   1 root  root         0 Jan 01 1980 cache", now)
+    assert d.is_dir and d.name == "cache"
+    assert parse_list_line("total 12", now) is None
+
+
+# -- мініатюри ----------------------------------------------------------------------------
+
+
+def chunks(data: bytes, size: int):
+    def retr(cb):
+        for i in range(0, len(data), size):
+            cb(data[i : i + size])
+    return retr
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 4096, 65536])
+def test_thumbnail_read_from_start_and_stops_early(chunk):
+    data = bambu_3mf(plates=2, gcode_size=500_000)
+    read = {"n": 0}
+
+    def retr(cb):
+        for i in range(0, len(data), chunk):
+            read["n"] += min(chunk, len(data) - i)
+            cb(data[i : i + chunk])
+
+    thumb = stream_thumbnail(retr)
+    assert thumb.data == PNG
+    assert thumb.plates == (1, 2)
+    # Читаємо лише початок: до моделі й gcode не доходимо.
+    assert read["n"] < 20_000 + chunk
+
+
+def test_thumbnail_absent_and_limits():
+    out = _Unseekable()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr(zipfile.ZipInfo("3D/3dmodel.model"), "x" * 1000, compress_type=zipfile.ZIP_DEFLATED)
+    with pytest.raises(SdError) as err:
+        stream_thumbnail(chunks(bytes(out.buf), 512))
+    assert err.value.code == "no_thumbnail"
+    with pytest.raises(SdError) as err:
+        stream_thumbnail(chunks(b"not a zip at all" * 10, 64))
+    assert err.value.code == "no_thumbnail"
+    scanner = ZipStreamScanner(max_bytes=100)
+    with pytest.raises(SdError):
+        scanner.feed(b"x" * 200)
+
+
+def test_timelapse_thumb_path():
+    assert timelapse_thumb_path("/timelapse/video_2025-04-04.avi") == "/timelapse/thumbnail/video_2025-04-04.jpg"
+    assert timelapse_thumb_path("/cache/a.3mf") is None
+
+
+# -- команда друку ------------------------------------------------------------------------
+
+
+def test_print_command_3mf_and_gcode():
+    cmd = print_command("/cache/Робі.3mf", plate=2, bed_leveling=True, timelapse=False, sequence_id="7")["print"]
+    assert cmd["command"] == "project_file"
+    assert cmd["param"] == "Metadata/plate_2.gcode"
+    assert cmd["url"] == "ftp:///cache/Робі.3mf"
+    assert cmd["use_ams"] is False and cmd["bed_leveling"] is True and cmd["subtask_name"] == "Робі"
+    g = print_command("/cache/a.gcode", plate=1, bed_leveling=False, timelapse=False, sequence_id="8")["print"]
+    assert g == {"sequence_id": "8", "command": "gcode_file", "param": "/sdcard/cache/a.gcode"}
+    with pytest.raises(SdError):
+        print_command("/timelapse/v.avi", plate=1, bed_leveling=True, timelapse=False, sequence_id="1")
+    with pytest.raises(SdError):
+        print_command("/cache/a.3mf", plate=0, bed_leveling=True, timelapse=False, sequence_id="1")
+
+
+def test_files_base_from_ws():
+    assert files_base_from_ws("wss://realtime.itrobotics.com.ua") == "https://realtime.itrobotics.com.ua"
+    assert files_base_from_ws("nonsense") == ""
+
+
+# -- сервіс файлів -------------------------------------------------------------------------
+
+
+class FakeCard:
+    files = {"/cache/a.3mf": bambu_3mf(), "/cache/b.gcode": b"G1\n" * 10}
+    deleted: list[str] = []
+    uploaded: dict[str, bytes] = {}
+    opened = 0
+
+    def __init__(self, host, code):  # noqa: ANN001
+        self.host = host
+
+    def open(self):
+        FakeCard.opened += 1
+
+    def close(self):
+        pass
+
+    def list_dir(self, path):  # noqa: ANN001
+        return [Entry("a.3mf", False, len(self.files["/cache/a.3mf"]), "2026-11-29T10:00")]
+
+    def stream(self, path, cb):  # noqa: ANN001
+        chunks(self.files[path], 4096)(cb)
+
+    def delete(self, path):  # noqa: ANN001
+        if path not in self.files:
+            raise SdError("not_found")
+        FakeCard.deleted.append(path)
+
+    def download(self, path, sink):  # noqa: ANN001
+        sink.write(self.files[path])
+        return len(self.files[path])
+
+    def upload(self, directory, name, source):  # noqa: ANN001
+        FakeCard.uploaded[f"{directory}/{name}"] = source.read()
+        return f"{directory}/{name}"
+
+
+class FakeResponse(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):  # noqa: ANN002
+        return False
+
+
+@pytest.fixture
+def service(tmp_path):
+    FakeCard.deleted, FakeCard.uploaded, FakeCard.opened = [], {}, 0
+    sent: list[dict] = []
+    requests: list = []
+
+    def http_open(request, timeout=0):  # noqa: ANN001
+        requests.append(request)
+        if request.get_method() == "PUT":
+            request.data.read()
+            return FakeResponse(b"{}")
+        return FakeResponse(b"model bytes for the printer")
+
+    svc = FilesService(
+        target=lambda pid: FileTarget(pid, "192.168.31.56", "12345678", "SN1", True) if pid == 3 else None,
+        send=sent.append,
+        link_connected=lambda: True,
+        token=lambda: "device-token",
+        files_base="https://realtime.example",
+        cache_dir=str(tmp_path),
+        card_factory=FakeCard,
+        http_open=http_open,
+    )
+    return svc, sent, requests
+
+
+def run_all(svc: FilesService) -> None:
+    """Виконує чергу синхронно — без потоку."""
+    while not svc._ops.empty() or not svc._thumb_jobs.empty():
+        job = svc._ops.get_nowait() if not svc._ops.empty() else svc._thumb_jobs.get_nowait()
+        try:
+            (svc._do_thumb if "key" in job else svc._do_op)(job)
+        finally:
+            svc._pending_thumbs.discard(job.get("key", ""))
+
+
+def test_handle_validates_before_queueing(service):
+    svc, _sent, _ = service
+    assert svc.handle({"action": "files_list", "printer_id": 99, "request_id": "req-1"}) == (False, "unknown_printer")
+    assert svc.handle({"action": "files_list", "printer_id": 3}) == (False, "bad_request")
+    assert svc.handle({"action": "files_delete", "printer_id": 3, "request_id": "req-1", "paths": ["/logger/x"]}) == (False, "bad_path")
+    assert svc.handle({"action": "files_download", "printer_id": 3, "request_id": "req-1", "path": "/cache/a.3mf", "token": "short"}) == (False, "bad_request")
+    assert svc.handle({"action": "files_upload", "printer_id": 3, "request_id": "req-1", "token": "t" * 32, "name": "x.exe"}) == (False, "bad_name")
+
+
+def test_list_delete_and_results(service):
+    svc, sent, _ = service
+    assert svc.handle({"action": "files_list", "printer_id": 3, "request_id": "req-1", "path": "/cache"}) == (True, "")
+    assert svc.handle({"action": "files_delete", "printer_id": 3, "request_id": "req-2", "paths": ["/cache/a.3mf", "/cache/zzz.3mf"]}) == (True, "")
+    run_all(svc)
+    listing = next(m for m in sent if m["type"] == "printers.files")
+    assert listing["entries"][0]["name"] == "a.3mf" and listing["path"] == "/cache"
+    result = next(m for m in sent if m["type"] == "printers.op")
+    assert result["stage"] == "error" and result["deleted"] == ["/cache/a.3mf"] and result["failed"] == ["/cache/zzz.3mf"]
+
+
+def test_thumbnail_is_cached_on_disk(service):
+    svc, sent, _ = service
+    item = {"path": "/cache/a.3mf", "size": 100, "mtime": "2026-11-29T10:00"}
+    assert svc.handle({"action": "files_thumb", "printer_id": 3, "items": [item]}) == (True, "")
+    run_all(svc)
+    thumb = next(m for m in sent if m["type"] == "printers.thumb")
+    assert thumb["mime"] == "image/png" and thumb["plates"] == [1]
+    opened = FakeCard.opened
+    sent.clear()
+    assert svc.handle({"action": "files_thumb", "printer_id": 3, "items": [item]}) == (True, "")
+    # Другий раз — із диска, без черги й без картки.
+    assert sent and sent[0]["type"] == "printers.thumb" and svc._thumb_jobs.empty()
+    assert FakeCard.opened == opened
+
+
+def test_download_and_upload_go_through_vps(service):
+    svc, sent, requests = service
+    token = "a" * 32
+    svc.handle({"action": "files_download", "printer_id": 3, "request_id": "req-3", "path": "/cache/b.gcode", "token": token})
+    svc.handle({"action": "files_upload", "printer_id": 3, "request_id": "req-4", "token": "b" * 32, "name": "Робі.3mf", "dir": "/cache"})
+    run_all(svc)
+    put = requests[0]
+    assert put.get_method() == "PUT" and put.full_url == f"https://realtime.example/printer-files/{token}"
+    assert put.headers["Authorization"] == "Bearer device-token"
+    assert FakeCard.uploaded == {"/cache/Робі.3mf": b"model bytes for the printer"}
+    done = [m for m in sent if m["type"] == "printers.op" and m["stage"] == "done"]
+    assert {m["op"] for m in done} == {"files_download", "files_upload"}
+    assert json.dumps(done)  # повідомлення серіалізуються

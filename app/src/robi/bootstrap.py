@@ -41,6 +41,7 @@ from .hardware.system import FakeSystemControls, SystemControls, make_system_con
 from .health.metrics import FrameStats, Metrics
 from .integration.crm import CrmClient
 from .integration.policy import UrlPolicy
+from .printers.files import files_base_from_ws
 from .printers.manager import PrintersManager
 from .modes.info import InfoMode
 from .modes.mascot import MascotMode
@@ -233,6 +234,8 @@ class App:
                 cache_dir=config.printers.cache_dir,
                 refresh_s=config.printers.refresh_s,
                 camera_interval_s=config.printers.camera_interval_s,
+                token=crm.fresh_token,
+                files_base=files_base_from_ws(config.crm.url),
             )
 
         # Налаштування стійки з CRM (D-068). Без збереженого набору діють

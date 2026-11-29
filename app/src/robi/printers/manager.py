@@ -33,6 +33,8 @@ from pathlib import Path
 
 from . import bambu
 from .camera import Frame, grab_frame
+from .files import FILE_ACTIONS, FileTarget, FilesService
+from .sdcard import SdError, print_command
 from .mqtt import MqttConnection, MqttError
 
 PORT = 8883
@@ -112,7 +114,10 @@ class PrinterRuntime:
     link_error: str = "connecting"
     updated_at_ms: int = 0
     tracker: bambu.JobTracker = field(default_factory=bambu.JobTracker)
-    outgoing: "queue.Queue[str]" = field(default_factory=lambda: queue.Queue(maxsize=16))
+    #: Дія (`pause`, `light_on`…) або готова MQTT-команда в байтах (друк файлу).
+    outgoing: "queue.Queue[str | bytes]" = field(default_factory=lambda: queue.Queue(maxsize=16))
+    #: Чий друк з картки зараз запускали — щоб відповідь принтера дійшла в CRM.
+    print_request: str = ""
     stop: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -142,6 +147,9 @@ class PrintersManager:
         camera_interval_s: float = CAMERA_INTERVAL_S,
         connection_factory: Callable[..., MqttConnection] = MqttConnection,
         camera_grab: Callable[[str, str], Frame | None] = grab_frame,
+        token: Callable[[], str] = lambda: "",
+        files_base: str = "",
+        files: FilesService | None = None,
     ) -> None:
         self._config_url = config_url
         self._events_url = events_url
@@ -163,6 +171,14 @@ class PrintersManager:
         self._viewers = 0
         self._threads: list[threading.Thread] = []
         self.last_config_error = ""
+        self.files = files or FilesService(
+            target=self._file_target,
+            send=send,
+            link_connected=link_connected,
+            token=token,
+            files_base=files_base,
+            cache_dir=cache_dir,
+        )
 
     # -- життєвий цикл -------------------------------------------------------
 
@@ -179,9 +195,11 @@ class PrintersManager:
             thread = threading.Thread(target=self._guard(target, name), name=name, daemon=True)
             thread.start()
             self._threads.append(thread)
+        self.files.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self.files.stop()
         self._config_wake.set()
         self._changed.set()
         with self._printers_lock:
@@ -208,8 +226,21 @@ class PrintersManager:
 
     # -- команди з CRM ---------------------------------------------------------
 
+    def _file_target(self, printer_id: int) -> FileTarget | None:
+        with self._printers_lock:
+            runtime = self._printers.get(printer_id)
+        if runtime is None:
+            return None
+        cfg = runtime.config
+        return FileTarget(cfg.id, cfg.host, cfg.access_code, cfg.serial, runtime.online)
+
     def command(self, payload: dict) -> tuple[bool, str]:
         """`command.printer`: (прийнято, причина відмови)."""
+        action = str(payload.get("action", ""))
+        if action in FILE_ACTIONS:
+            return self.files.handle(payload)
+        if action == "print_file":
+            return self._print_file(payload)
         try:
             printer_id = int(payload.get("printer_id"))
         except (TypeError, ValueError):
@@ -236,6 +267,43 @@ class PrintersManager:
             with runtime.lock:
                 runtime.tracker.stopped_by_command(key)
         _log(f"{runtime.config.name}: команда {action}")
+        return True, ""
+
+    def _print_file(self, payload: dict) -> tuple[bool, str]:
+        """Друк файлу з картки. Принтер мусить бути вільним — стійка перевіряє сама."""
+        try:
+            printer_id = int(payload.get("printer_id"))
+        except (TypeError, ValueError):
+            return False, "unknown_printer"
+        with self._printers_lock:
+            runtime = self._printers.get(printer_id)
+        if runtime is None:
+            return False, "unknown_printer"
+        with runtime.lock:
+            online = runtime.online
+            state = bambu.state_of(runtime.report)
+        if not online:
+            return False, "printer_offline"
+        if state in bambu.ACTIVE:
+            return False, "printer_busy"
+        request_id = str(payload.get("request_id", ""))[:64]
+        plate = payload.get("plate", 1)
+        try:
+            command = print_command(
+                str(payload.get("path", "")),
+                plate=int(plate) if isinstance(plate, int) and not isinstance(plate, bool) else 1,
+                bed_leveling=payload.get("bed_leveling") is not False,
+                timelapse=payload.get("timelapse") is True,
+                sequence_id=str(int(time.time()) % 1_000_000),
+            )
+        except SdError as exc:
+            return False, exc.code
+        try:
+            runtime.outgoing.put_nowait(json.dumps(command, separators=(",", ":")).encode("utf-8"))
+        except queue.Full:
+            return False, "printer_busy"
+        runtime.print_request = request_id
+        _log(f"{runtime.config.name}: друк з картки {payload.get('path')}")
         return True, ""
 
     # -- список принтерів --------------------------------------------------------
@@ -372,6 +440,9 @@ class PrintersManager:
                 action = runtime.outgoing.get_nowait()
             except queue.Empty:
                 return
+            if isinstance(action, bytes):
+                connection.publish(f"device/{runtime.config.serial}/request", action)
+                continue
             connection.publish(f"device/{runtime.config.serial}/request", bambu.command_payload(action, seq))
             if action in ("light_on", "light_off"):
                 # Прошивка не завжди шле lights_report одразу — показуємо очікуване.
@@ -383,6 +454,20 @@ class PrintersManager:
         data = bambu.parse_report(payload)
         if not data or not isinstance(data.get("print"), dict):
             return
+        command = data["print"].get("command")
+        if command in ("project_file", "gcode_file") and "result" in data["print"]:
+            # Відповідь принтера на «друкувати файл з картки» — у CRM як результат дії.
+            result = str(data["print"].get("result", "")).lower()
+            reason = str(data["print"].get("reason", ""))[:120]
+            self._send_op({
+                "type": "printers.op",
+                "printer_id": runtime.config.id,
+                "request_id": runtime.print_request,
+                "op": "print_file",
+                "stage": "done" if result == "success" else "error",
+                **({} if result == "success" else {"error": reason or result or "failed"}),
+            })
+            runtime.print_request = ""
         with runtime.lock:
             bambu.merge(runtime.report, data["print"])
             runtime.updated_at_ms = int(time.time() * 1000)
@@ -390,6 +475,10 @@ class PrintersManager:
         for event in events:
             self._queue_event({"printer_id": runtime.config.id, **event})
         self._changed.set()
+
+    def _send_op(self, message: dict) -> None:
+        if self._link_connected():
+            self._send(message)
 
     # -- звіти в ws-server -------------------------------------------------------
 
