@@ -193,7 +193,15 @@ class JobTracker:
     - `finished` / `failed` — друк перейшов у кінцевий стан. Якщо стійка
       щойно стартувала й одразу бачить кінцевий стан, подія йде лише для
       свіжого друку (`LATE_TERMINAL_MAX_S`);
-    - `error` — під час друку з'явився новий код помилки (раз на друк+код).
+    - `error` — під час друку з'явилась помилка. Одна подія на «епізод»:
+      принтер видає кілька кодів поспіль (закінчився пластик — чотири коди за
+      хвилину), а людині досить одного сповіщення. Новий епізод — лише коли
+      помилки зникли й з'явились знову.
+
+    «Завершено» / «не вдався» — лише для друку, який стійка бачила в роботі:
+    на старті нового друку принтер спершу шле нову назву, а стан ще кілька
+    секунд лишається FINISH від попереднього — інакше новий друк «завершувався»
+    одразу після запуску.
 
     Друк, зупинений командою з CRM, не дає `failed`: у журналі вже є
     «Зупинено з CRM», а «друк не вдався» вводило б в оману.
@@ -212,6 +220,29 @@ class JobTracker:
     local_base: str | None = None
     local_key: str | None = None
     local_since: float | None = None
+    error_active: bool = False
+
+    # -- пам'ять між перезапусками стійки ------------------------------------------
+
+    def export(self) -> dict:
+        """Що зберегти на диск: ключ друку без ідентифікатора й побачені друки."""
+        return {
+            "local_base": self.local_base,
+            "local_key": self.local_key,
+            "local_since": self.local_since,
+            "started": sorted(self.started_keys)[-20:],
+        }
+
+    def restore(self, saved: object) -> None:
+        """Після перезапуску той самий друк лишається тим самим (без повторного «почав»)."""
+        if not isinstance(saved, dict):
+            return
+        base, key, since = saved.get("local_base"), saved.get("local_key"), saved.get("local_since")
+        if isinstance(base, str) and isinstance(key, str) and isinstance(since, (int, float)):
+            self.local_base, self.local_key, self.local_since = base, key, float(since)
+        started = saved.get("started")
+        if isinstance(started, list):
+            self.started_keys.update(k for k in started[:50] if isinstance(k, str))
 
     def stopped_by_command(self, key: str) -> None:
         self.stopped_key = key
@@ -262,19 +293,27 @@ class JobTracker:
             if key not in self.started_keys:
                 self.started_keys.add(key)
                 events.append({**base, "kind": "started", "duration_min": None, "error_code": ""})
-            for code in self._error_codes(report):
-                error_key = f"{key}#{code}"
+            codes = self._error_codes(report)
+            if codes and not self.error_active:
+                error_key = f"{key}#{codes[0]}"
                 if error_key not in self.error_keys:
                     self.error_keys.add(error_key)
-                    events.append({**base, "kind": "error", "duration_min": None, "error_code": code})
+                    events.append({**base, "kind": "error", "duration_min": None, "error_code": codes[0], "error_count": len(codes)})
+            self.error_active = bool(codes)
         elif state in ("finish", "failed") and key not in self.terminal_keys:
             self.terminal_keys.add(key)
-            fresh = not first or (started is not None and now_s - started <= LATE_TERMINAL_MAX_S)
+            if first:
+                # Стійка щойно стартувала: кінець друку, якого вона не бачила, — лише свіжий.
+                fresh = started is not None and now_s - started <= LATE_TERMINAL_MAX_S
+            else:
+                fresh = key in self.started_keys
             by_command = state == "failed" and self.stopped_key == key
             if fresh and not by_command:
                 kind = "finished" if state == "finish" else "failed"
                 events.append({**base, "kind": kind, "duration_min": duration, "error_code": ""})
 
+        if state not in ACTIVE:
+            self.error_active = False
         self.last_state = state
         # Пам'ять не росте безмежно: стійка працює тижнями.
         for bucket in (self.started_keys, self.terminal_keys, self.error_keys):

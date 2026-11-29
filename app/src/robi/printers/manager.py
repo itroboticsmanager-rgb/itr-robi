@@ -378,6 +378,7 @@ class PrintersManager:
                 if printer_id in self._printers:
                     continue
                 runtime = PrinterRuntime(config=printer)
+                runtime.tracker.restore(self._load_tracker(printer_id))
                 thread = threading.Thread(
                     target=self._guard(lambda r=runtime: self._printer_forever(r), f"printer-{printer_id}"),
                     name=f"printer-{printer_id}",
@@ -472,9 +473,36 @@ class PrintersManager:
             bambu.merge(runtime.report, data["print"])
             runtime.updated_at_ms = int(time.time() * 1000)
             events = runtime.tracker.update(runtime.report)
+            saved = runtime.tracker.export() if events else None
         for event in events:
             self._queue_event({"printer_id": runtime.config.id, **event})
+        if saved is not None:
+            self._save_tracker(runtime.config.id, saved)
         self._changed.set()
+
+    # -- пам'ять друків між перезапусками ------------------------------------------
+
+    def _tracker_path(self, printer_id: int) -> Path | None:
+        return self._cache.parent / "jobs" / f"{printer_id}.json" if self._cache is not None else None
+
+    def _load_tracker(self, printer_id: int) -> object:
+        path = self._tracker_path(printer_id)
+        if path is None:
+            return None
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def _save_tracker(self, printer_id: int, data: dict) -> None:
+        path = self._tracker_path(printer_id)
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data), encoding="utf-8")
+        except OSError as exc:
+            _log(f"пам'ять друку не записано: {type(exc).__name__}")
 
     def _send_op(self, message: dict) -> None:
         if self._link_connected():

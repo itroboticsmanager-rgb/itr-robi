@@ -238,6 +238,50 @@ def test_stop_from_crm_on_bare_print_is_not_failure():
     assert tracker.update(bare("FAILED"), 1300) == []
 
 
+def test_new_print_announced_while_still_finish_is_not_finished():
+    # Як на проді 29.11: принтер спершу шле нову назву, а стан ще FINISH.
+    bare = lambda name, state: {"gcode_state": state, "subtask_name": name}
+    tracker = bambu.JobTracker()
+    assert kinds(tracker.update(bare("A.3mf", "RUNNING"), 1000)) == ["started"]
+    assert kinds(tracker.update(bare("A.3mf", "FINISH"), 2000)) == ["finished"]
+    assert tracker.update(bare("B.3mf", "FINISH"), 2100) == []
+    assert kinds(tracker.update(bare("B.3mf", "RUNNING"), 2105)) == ["started"]
+    # Те саме для друку з task_id (з Bambu Studio).
+    studio = lambda task, state: {"gcode_state": state, "subtask_name": "x", "task_id": task}
+    tracker = bambu.JobTracker()
+    tracker.update(studio("11", "RUNNING"), 1000)
+    tracker.update(studio("11", "FINISH"), 2000)
+    assert tracker.update(studio("12", "FINISH"), 2100) == []
+
+
+def test_burst_of_error_codes_is_one_event():
+    # Як на F-18: закінчився пластик — чотири коди за дві хвилини.
+    tracker = bambu.JobTracker()
+    run = lambda **extra: {"gcode_state": "RUNNING", "subtask_name": "owl", **extra}
+    tracker.update(run(), 1000)
+    first = tracker.update(run(print_error=0x07FF8010), 1100)
+    assert kinds(first) == ["error"] and first[0]["error_code"] == "07FF_8010" and first[0]["error_count"] == 1
+    hms = [{"attr": 0x12FF8000, "code": 0x00020001}]
+    assert tracker.update(run(print_error=0x07FF8010, hms=hms), 1104) == []
+    assert tracker.update({"gcode_state": "PAUSE", "subtask_name": "owl", "print_error": 0x07FF8007, "hms": hms}, 1180) == []
+    # Помилки прибрали, друк пішов далі, потім нова — це вже новий епізод.
+    tracker.update(run(), 1300)
+    again = tracker.update(run(print_error=0x0300400C), 1400)
+    assert kinds(again) == ["error"]
+
+
+def test_tracker_survives_kiosk_restart():
+    bare = lambda state: {"gcode_state": state, "subtask_name": "dove.stl"}
+    before = bambu.JobTracker()
+    assert kinds(before.update(bare("RUNNING"), 1000)) == ["started"]
+    saved = json.loads(json.dumps(before.export()))
+    after = bambu.JobTracker()
+    after.restore(saved)
+    assert after.update(bare("RUNNING"), 5000) == []  # той самий друк — без повторного «почав»
+    done = after.update(bare("FINISH"), 7000)
+    assert kinds(done) == ["finished"] and done[0]["duration_min"] == 100
+
+
 # -- команди ---------------------------------------------------------------------------
 
 
