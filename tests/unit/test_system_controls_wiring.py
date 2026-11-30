@@ -39,7 +39,7 @@ def test_explicit_controls_are_used_and_receive_targets():
 
     assert controls.brightness == [5]
     assert controls.volume == [40]
-    assert app._settings_report == "brightness=ok,volume=ok"
+    assert app._settings_report == "brightness=ok,volume=ok,screen=lit"
 
 
 def test_headless_without_controls_stays_fake():

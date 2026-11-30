@@ -27,8 +27,11 @@ from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, time as clock_time
 from pathlib import Path
 
+from robi.service_menu import PinHash
+
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-AFTER_HOURS = ("same", "dim", "sleep")
+#: "off" — чорний екран, стійка працює (D-071, `robi.screen`).
+AFTER_HOURS = ("same", "dim", "sleep", "off")
 MAX_PAYLOAD_BYTES = 64 * 1024
 CACHE = "settings.json"
 PENDING = "settings.pending.json"
@@ -125,6 +128,7 @@ class KioskSettings:
         return Effective(
             open_now=open_now,
             sleeping=not open_now and self.after_hours == "sleep",
+            screen_off=not open_now and self.after_hours == "off",
             brightness=(self.night_brightness if night else self.brightness) if self.manage_display else None,
             volume=(self.night_volume if night else self.volume) if self.manage_volume else None,
             camera_allowed=open_now or not self.camera_open_hours_only,
@@ -151,6 +155,9 @@ class Effective:
 
     open_now: bool
     sleeping: bool
+    #: Розклад хоче чорний екран (`after_hours = "off"`). Що діє насправді —
+    #: вирішує `ScreenControl` разом із ручним рішенням і дотиком.
+    screen_off: bool
     #: None — не керувати, лишити як виставлено на планшеті.
     brightness: int | None
     volume: int | None
@@ -186,6 +193,9 @@ def _schedule(raw: object) -> dict[str, tuple[str, str] | None]:
 class SettingsSet:
     revision: int
     settings: KioskSettings
+    #: Шкільний PIN персоналу (сіль + SHA-256) для прихованого меню (D-071).
+    #: None — у CRM його ще не задано, меню не відкривається.
+    teacher_pin: PinHash | None = None
 
 
 class SettingsStore:
@@ -253,4 +263,7 @@ def _set_from(raw: object) -> SettingsSet:
     revision = raw.get("revision")
     if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
         raise SettingsError("revision має бути невід'ємним цілим")
-    return SettingsSet(revision, KioskSettings.from_dict(raw.get("settings", {})))
+    return SettingsSet(
+        revision, KioskSettings.from_dict(raw.get("settings", {})),
+        PinHash.parse(raw.get("teacher_pin")),
+    )

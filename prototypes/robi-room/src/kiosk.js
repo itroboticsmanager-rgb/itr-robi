@@ -5,6 +5,7 @@ import { createBannerArt } from './banners.js';
 import { createFormScreen, WARN_BEFORE_MS } from './form.js';
 import { applyKioskSettings, kioskSettings } from './kiosk-settings.js';
 import { createLessonsScreen, hasLessonsAhead } from './lessons.js';
+import { createServiceMenu } from './service-menu.js';
 
 const $ = s => document.querySelector(s);
 
@@ -25,6 +26,41 @@ export function createKiosk({ pauseScene, mascot }) {
   $('#screens').append(sleep);
   addEventListener('pointerdown', () => { lastTouch = performance.now(); }, { capture: true, passive: true });
   sleep.addEventListener('pointerdown', () => setAsleep(false));
+  // «Екран вимкнено» (D-071): чорна сторінка, а стійка працює — через неї
+  // йдуть принтери й канал CRM. Що чорним має бути, вирішує служба; сторінка
+  // лише показує й повідомляє про дотик, щоб служба підняла підсвітку.
+  let black = false, localWakeUntil = 0, lastAwakePost = 0;
+  const blackScreen = element('section', 'screen-off'); blackScreen.hidden = true;
+  blackScreen.setAttribute('aria-label', 'Екран вимкнено. Торкніться, щоб увімкнути');
+  $('#screens').append(blackScreen);
+  addEventListener('pointerdown', () => {
+    if (!kioskSettings.screen_wanted_off) return;
+    const now = performance.now();
+    if (black) { localWakeUntil = now + 2500; setBlack(false); }
+    if (now - lastAwakePost > 3000) {
+      lastAwakePost = now;
+      fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'awake' }), signal: AbortSignal.timeout(3000) }).catch(() => {});
+    }
+  }, { capture: true, passive: true });
+  // Дотик, що розбудив екран, не має натиснути кнопку під ним.
+  blackScreen.addEventListener('pointerdown', event => { event.preventDefault(); event.stopPropagation(); });
+  blackScreen.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); });
+  function setBlack(value) {
+    if (value === black) return;
+    black = value; blackScreen.hidden = !value;
+    $('#home').inert = value || asleep || mode !== 'home' || lessonsScreen.open;
+    pauseScene(value || asleep || lessonsScreen.open || mode !== 'home');
+  }
+  const serviceMenu = createServiceMenu(document.body, {
+    post: async payload => {
+      try {
+        const response = await fetch('/api/action', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(4000) });
+        return response.ok ? await response.json() : null;
+      } catch { return null; }
+    },
+    canOpen: () => !black,
+    onOpenChange: () => { lastTouch = performance.now(); },
+  });
   function setAsleep(value) {
     if (value === asleep) return;
     asleep = value; sleep.hidden = !value;
@@ -488,7 +524,9 @@ export function createKiosk({ pauseScene, mascot }) {
     syncBannerMotion();
     if (lessonsScreen.open && now - lastTouch > timeout * 1000) closeLessons();
     if (lessonsScreen.open && now - lessonsTickAt > 15000) { lessonsTickAt = now; lessonsScreen.tick(); }
-    setAsleep(kioskSettings.sleeping && mode === 'home' && !lessonsScreen.open && now - lastTouch > timeout * 1000);
+    if (serviceMenu.open) lastTouch = now;
+    setBlack(kioskSettings.screen_off && mode === 'home' && !lessonsScreen.open && !serviceMenu.open && now >= localWakeUntil);
+    setAsleep(!black && kioskSettings.sleeping && mode === 'home' && !lessonsScreen.open && !serviceMenu.open && now - lastTouch > timeout * 1000);
     // Кнопок каруселі немає, тож банери гортаються самі завжди, і при
     // зменшеній анімації теж (тоді лише без переходу), інакше кіоск
     // назавжди лишився б на першому банері.

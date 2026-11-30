@@ -52,6 +52,8 @@ from .web import LocalWebService, MemoryAsset, MemoryStream, WebServiceError, sn
 from .web.bridge import WebBridge
 from .scanner import BarcodeScanner
 from .settings import KioskSettings, SettingsSet, SettingsStore
+from .screen import DARK_BRIGHTNESS, ScreenControl
+from .service_menu import ServiceMenuGate
 from .wifi import WifiAccess, WifiShareError, WindowsWifiProvider
 from .ui.overlay import Overlay
 from .vision.fake import FakeVision
@@ -250,6 +252,16 @@ class App:
         self._settings_thread: threading.Thread | None = None
         self._settings_applied: dict[str, int] = {}
         self._settings_report = "none"
+        # «Екран вимкнено», а стійка працює (D-071): чорна сторінка й нульова
+        # підсвітка замість сну Windows, який зупинив би й принтери.
+        self.screen_power = ScreenControl(config.settings.cache_dir or None)
+        self._screen_dark = False
+        #: Яскравість, яку мав планшет перед «вимкненням», якщо CRM нею не керує.
+        self._screen_restore: int | None = None
+        self._apply_lock = threading.RLock()
+        self._screen_stop = threading.Event()
+        self._screen_kick = threading.Event()
+        self.service_menu = ServiceMenuGate()
         #: Монотонний момент, коли служба завершиться за командою CRM (наглядач
         #: перезапустить її й Edge). None — перезапуску не просили.
         self._restart_due: float | None = None
@@ -422,11 +434,32 @@ class App:
             self._settings_wake.wait(15.0)
 
     def _apply_settings(self, *, force: bool = False, now: datetime | None = None) -> None:
+        with self._apply_lock:
+            self._apply_settings_locked(force=force, now=now)
+
+    def _apply_settings_locked(self, *, force: bool, now: datetime | None) -> None:
         effective = self._settings_set.settings.effective(now or datetime.now())
         self._settings_effective = effective
+        dark = self._compute_screen_dark(effective)
+        self._screen_dark = dark
+        brightness = effective.brightness
+        if dark:
+            if self._screen_restore is None and brightness is None:
+                # CRM яскравістю не керує — потім повернемо ту, що була на планшеті.
+                current = self.system.get_brightness()
+                self._screen_restore = current if current is not None and current > DARK_BRIGHTNESS else 80
+            brightness = DARK_BRIGHTNESS
+        elif self._screen_restore is not None:
+            if brightness is None:
+                # Одноразове повернення: далі яскравість знову не наша справа.
+                if self.system.set_brightness(self._screen_restore):
+                    self._screen_restore = None
+                self._settings_applied.pop("brightness", None)
+            else:
+                self._screen_restore = None
         report: list[str] = []
         for name, target, setter in (
-            ("brightness", effective.brightness, self.system.set_brightness),
+            ("brightness", brightness, self.system.set_brightness),
             ("volume", effective.volume, self.system.set_volume),
         ):
             if target is None:
@@ -439,7 +472,50 @@ class App:
                 else:
                     self._settings_applied.pop(name, None)
             report.append(f"{name}={'ok' if self._settings_applied.get(name) == target else 'failed'}")
+        report.append(f"screen={'dark' if dark else 'lit'}")
         self._settings_report = ",".join(report)
+
+    # -- екран (D-071) -------------------------------------------------------
+
+    def _compute_screen_dark(self, effective=None) -> bool:
+        """Чорний лише головний екран: QR, анкету чи меню, що їх щойно відкрили, не ховаємо."""
+        effective = effective or self._settings_effective
+        if self.coordinator.active.mode is not ModeName.MASCOT:
+            return False
+        return self.screen_power.dark(open_now=effective.open_now, schedule_dark=effective.screen_off)
+
+    def _screen_wanted_dark(self) -> bool:
+        effective = self._settings_effective
+        return self.screen_power.wanted_dark(open_now=effective.open_now, schedule_dark=effective.screen_off)
+
+    def _screen_forever(self) -> None:
+        """Стежить за переходами «світло - чорно» й одразу міняє підсвітку.
+
+        Розклад перевіряється й у потоці налаштувань, але раз на 15 с; дотик
+        чи команда мусять діяти за пів секунди.
+        """
+        while not self._screen_stop.is_set():
+            try:
+                effective = self._settings_set.settings.effective(datetime.now())
+                if self._compute_screen_dark(effective) != self._screen_dark:
+                    self._apply_settings()
+            except Exception as exc:  # noqa: BLE001 — потік мусить жити далі
+                try:
+                    print(f"[screen] збій, продовжую: {type(exc).__name__}: {exc}", flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._screen_kick.wait(0.5)
+            self._screen_kick.clear()
+
+    def _idle_timeout_s(self) -> float:
+        kiosk = self._settings_set.settings
+        return float(kiosk.idle_timeout_s if self._settings_set.revision else self.config.content.timeout_s)
+
+    def set_screen(self, state: str) -> None:
+        """Ручне рішення: `off` / `on` / `auto`. Діє до найближчої межі розкладу."""
+        self.screen_power.set_manual(state, self._settings_effective.open_now)
+        print(f"[screen] вручну: {state}", flush=True)
+        self._screen_kick.set()
 
     def _initial_content(self, config: Config) -> tuple[Content | None, Path | None]:
         """Меню з CRM, якщо набір уже був; інакше локальний файл.
@@ -543,6 +619,9 @@ class App:
             )
             self._banner_thread.start()
 
+        if self.config.web.enabled:
+            threading.Thread(target=self._screen_forever, name="robi-screen", daemon=True).start()
+
         if self._settings_store is not None:
             self._settings_thread = threading.Thread(
                 target=self._settings_forever, name="robi-settings", daemon=True
@@ -644,6 +723,8 @@ class App:
         # до того — як у конфігурації пристрою.
         state["idle_timeout_s"] = kiosk.idle_timeout_s if self._settings_set.revision else self.config.content.timeout_s
         state["settings"] = kiosk.for_web(self._settings_effective)
+        state["settings"]["screen_off"] = self._compute_screen_dark()
+        state["settings"]["screen_wanted_off"] = self._screen_wanted_dark()
         state["lessons_today"] = [lesson.for_web() for lesson in self._lessons_today]
         state["mascot"]["gaze"] = list(mascot.face._gaze) if self.vision.capturing and mascot._since_face < 1.5 else None
         state["banners"] = [
@@ -716,6 +797,8 @@ class App:
 
     def _web_action(self, payload: dict) -> dict:
         action = payload.get("action")
+        if action in ("awake", "service_login", "service"):
+            return self._web_service_action(action, payload)
         active = self.coordinator.active
         token = self._web_snapshot().get("display", {}).get("token")
         if action in ("close", "activity") and active.mode is ModeName.FORM:
@@ -818,8 +901,58 @@ class App:
         self._publish_web()
         return {"ok": True, "snapshot": self._web_snapshot()}
 
+    def _web_service_action(self, action: str, payload: dict) -> dict:
+        """Дотик по чорному екрану й приховане меню персоналу (D-071)."""
+        if action == "awake":
+            # Будимо лише те, що справді має бути чорним: звичайний дотик
+            # удень нічого не змінює.
+            if self._screen_wanted_dark():
+                self.screen_power.wake(self._idle_timeout_s())
+                self._screen_kick.set()
+            return {"ok": True}
+        if action == "service_login":
+            token, reason = self.service_menu.login(payload.get("pin"), self._settings_set.teacher_pin)
+            if token is None:
+                return {"ok": False, "reason": reason}
+            return {"ok": True, "session": token, "status": self._service_status()}
+        if not self.service_menu.check(payload.get("session")):
+            return {"ok": False, "reason": "session"}
+        op = payload.get("op")
+        if op == "status":
+            return {"ok": True, "status": self._service_status()}
+        if op == "logout":
+            self.service_menu.logout()
+            return {"ok": True}
+        if op in ("screen_off", "screen_on", "screen_auto"):
+            self.service_menu.logout()
+            self.set_screen(op.removeprefix("screen_"))
+            return {"ok": True}
+        if op == "restart":
+            if not self.config.web.enabled:
+                return {"ok": False, "reason": "unsupported_mode"}
+            self.service_menu.logout()
+            print("[service] перезапуск з меню на стійці", flush=True)
+            self._restart_due = time.monotonic() + RESTART_DELAY_S
+            return {"ok": True}
+        return {"ok": False, "reason": "unknown_op"}
+
+    def _service_status(self) -> dict:
+        """Що видно в меню: чи на зв'язку, яка версія, що з екраном."""
+        crm = self.crm.status if self.crm is not None else None
+        return {
+            "device_id": self.config.device_id,
+            "release": RELEASE_NAME,
+            "crm": None if crm is None else bool(crm.connected),
+            "printers": self.printers is not None,
+            "screen": self.screen_power.manual,
+            "screen_by_schedule": self._settings_effective.screen_off,
+            "open_now": self._settings_effective.open_now,
+        }
+
     def shutdown(self) -> None:
         self._settings_stop.set()
+        self._screen_stop.set()
+        self._screen_kick.set()
         self._lessons_stop.set()
         self._settings_wake.set()
         self._banner_stop.set()
@@ -1040,6 +1173,17 @@ class App:
             self._screenshot_busy.set()
             threading.Thread(target=self._send_screenshot, name="robi-screenshot", daemon=True).start()
             return CommandResult(cmd.command_id, CommandStatus.ACCEPTED)
+        if cmd.kind is CommandKind.SCREEN:
+            # Екран — теж не режим: координатор не бере участі (D-071).
+            if not self.config.web.enabled:
+                return CommandResult(cmd.command_id, CommandStatus.REJECTED, "unsupported_mode")
+            state = cmd.payload.get("state")
+            if state not in ("off", "on", "auto"):
+                return CommandResult(cmd.command_id, CommandStatus.REJECTED, "bad_state")
+            if cmd.expired():
+                return CommandResult(cmd.command_id, CommandStatus.REJECTED, "expired")
+            self.set_screen(state)
+            return CommandResult(cmd.command_id, CommandStatus.ACCEPTED)
         if cmd.kind is CommandKind.PRINTER:
             # Принтер — не режим екрана: координатор і пріоритети тут ні до чого.
             if self.printers is None:
@@ -1153,6 +1297,8 @@ class App:
             and self.config.features.camera
             and self.config.vision.camera_allowed_at(datetime.now().time())
             and self._settings_effective.camera_allowed
+            # За чорним екраном дивитися нема на що: будить дотик.
+            and not self._screen_dark
         )
         if wants and not self.vision.capturing:
             self.vision.start_capture()

@@ -19,3 +19,11 @@ test('криві значення лишають типові', () => {
   applyKioskSettings(null);
   assert.deepEqual({ ...kioskSettings }, { ...DEFAULTS });
 });
+
+test('чорний екран (D-071) приходить зі знімка', () => {
+  applyKioskSettings({ screen_off: true, screen_wanted_off: true });
+  assert.equal(kioskSettings.screen_off, true);
+  assert.equal(kioskSettings.screen_wanted_off, true);
+  applyKioskSettings({ screen_off: 'yes' });
+  assert.equal(kioskSettings.screen_off, false);
+});

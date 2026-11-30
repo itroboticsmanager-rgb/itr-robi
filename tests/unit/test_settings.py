@@ -76,7 +76,7 @@ def test_unknown_fields_are_ignored_for_newer_crm():
     ({"volume": True}, "volume"),
     ({"idle_timeout_s": "45"}, "idle_timeout_s"),
     ({"show_wifi": 1}, "show_wifi"),
-    ({"after_hours": "off"}, "after_hours"),
+    ({"after_hours": "nap"}, "after_hours"),
     ({"schedule": {"mon": ["9:00", "20:00"]}}, "schedule.mon"),
     ({"schedule": {"mon": ["10:00", "10:00"]}}, "schedule.mon"),
     ({"schedule": []}, "schedule"),
@@ -169,7 +169,7 @@ def test_app_applies_only_changes_and_reports_them(tmp_path):
         app._apply_settings(now=MON_NIGHT)
         assert app.system.brightness == [70, 20]
         assert app.system.volume == []
-        assert app._settings_report == "brightness=ok,volume=off"
+        assert app._settings_report == "brightness=ok,volume=off,screen=lit"
         app._apply_settings(now=MON_NIGHT, force=True)
         assert app.system.brightness == [70, 20, 20]
     finally:
@@ -184,7 +184,7 @@ def test_failed_control_is_reported_and_retried(tmp_path):
         app._apply_settings(now=MON_NOON)
         app._apply_settings(now=MON_NOON)
         assert app.system.volume == [40, 40]
-        assert app._settings_report == "brightness=off,volume=failed"
+        assert app._settings_report == "brightness=off,volume=failed,screen=lit"
     finally:
         app.shutdown()
 
@@ -205,7 +205,7 @@ def test_web_snapshot_carries_kiosk_settings(tmp_path):
         assert snapshot["settings"] | {} == {
             "idle_timeout_s": 90, "banner_interval_s": 14, "reduced_motion": False,
             "video_sound": True, "video_volume": 40, "show_wifi": False, "show_scanner": True,
-            "open_now": False, "sleeping": True,
+            "open_now": False, "sleeping": True, "screen_off": False, "screen_wanted_off": False,
         }
         assert "volume" not in snapshot["settings"]
     finally:

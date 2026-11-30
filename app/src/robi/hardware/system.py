@@ -27,6 +27,8 @@ class SystemControls(Protocol):
 
     def set_brightness(self, percent: int) -> bool: ...
 
+    def get_brightness(self) -> int | None: ...
+
     def set_volume(self, percent: int) -> bool: ...
 
 
@@ -39,10 +41,17 @@ class FakeSystemControls:
         self.ok = ok
         self.brightness: list[int] = []
         self.volume: list[int] = []
+        #: Що «стоїть» на екрані зараз — для повернення після чорного екрана.
+        self.current_brightness: int | None = 70
 
     def set_brightness(self, percent: int) -> bool:
         self.brightness.append(percent)
+        if self.ok:
+            self.current_brightness = percent
         return self.ok
+
+    def get_brightness(self) -> int | None:
+        return self.current_brightness if self.ok else None
 
     def set_volume(self, percent: int) -> bool:
         self.volume.append(percent)
@@ -70,6 +79,26 @@ class WindowsSystemControls:
         except (OSError, subprocess.SubprocessError):
             return False
         return result.returncode == 0
+
+    def get_brightness(self) -> int | None:
+        """Поточна яскравість (0–100) або None, якщо WMI не відповів."""
+        script = (
+            "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop "
+            "| Select-Object -First 1).CurrentBrightness"
+        )
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, timeout=15, text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        try:
+            value = int((result.stdout or "").strip())
+        except ValueError:
+            return None
+        return value if result.returncode == 0 and 0 <= value <= 100 else None
 
     def set_volume(self, percent: int) -> bool:
         try:

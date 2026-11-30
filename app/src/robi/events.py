@@ -115,6 +115,8 @@ class CommandKind(str, Enum):
     SCREENSHOT = "command.screenshot"
     #: 3D-принтер: пауза / продовжити / стоп / підсвітка (D-070).
     PRINTER = "command.printer"
+    #: Екран: `off` — чорний, стійка працює; `on`; `auto` — за розкладом (D-071).
+    SCREEN = "command.screen"
 
 
 @dataclass(frozen=True, slots=True)

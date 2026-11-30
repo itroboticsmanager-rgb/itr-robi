@@ -12,6 +12,10 @@ export const DEFAULTS = Object.freeze({
   show_scanner: true,
   open_now: true,
   sleeping: false,
+  // Чорний екран, стійка працює (D-071): `screen_off` — що діє зараз,
+  // `screen_wanted_off` — що хоче розклад чи людина без урахування дотику.
+  screen_off: false,
+  screen_wanted_off: false,
 });
 
 const RANGES = { banner_interval_s: [4, 120], video_volume: [0, 100] };

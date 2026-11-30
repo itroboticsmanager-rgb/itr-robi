@@ -299,7 +299,7 @@ class CrmClient:
         await ws.send(json.dumps({
             "type": "device.hello",
             "device_id": self._device_id,
-            "capabilities": ["mascot", "qr", "restart", "screenshot", "printers"],
+            "capabilities": ["mascot", "qr", "restart", "screenshot", "printers", "screen"],
         }))
 
     async def _pump(self, ws) -> None:

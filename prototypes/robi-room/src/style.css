@@ -218,3 +218,24 @@ html,body{overscroll-behavior:none}
 .lessons-empty{margin:0;padding:22px;border-radius:18px;background:var(--paper);border:1px solid var(--line);font-size:1.1rem;line-height:1.5}
 @media(max-width:700px){.lessons-screen{padding:18px}.lessons-grid{grid-template-columns:1fr}}
 @media(min-width:1500px){.lessons-screen{padding:40px 60px}}
+
+/* «Екран вимкнено» (D-071): чорна сторінка над усім, підсвітку гасить служба. */
+.screen-off{position:fixed;inset:0;z-index:90;background:#000;cursor:none}
+/* Приховане меню персоналу (D-071). */
+.service-menu{position:fixed;inset:0;z-index:100;display:grid;place-items:center;padding:24px;background:oklch(18% .03 255 / .72);backdrop-filter:blur(6px)}
+.service-card{width:min(460px,100%);max-height:100%;overflow:auto;padding:28px;border-radius:24px;background:var(--paper);color:var(--ink);box-shadow:0 30px 60px -30px oklch(10% .03 255 / .6);display:flex;flex-direction:column;gap:16px}
+.service-title{margin:0;font-size:1.5rem;font-weight:680;letter-spacing:-.03em}
+.service-hint{margin:0;color:var(--muted);font-size:.95rem}
+.service-error{margin:0;color:oklch(48% .19 28);font-weight:600;font-size:.95rem}
+.pin-dots{display:flex;gap:14px;justify-content:center;padding:6px 0}
+.pin-dot{width:16px;height:16px;border-radius:50%;border:2px solid var(--line)}
+.pin-dot.filled{background:var(--blue);border-color:var(--blue)}
+.pin-pad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.pin-key{min-height:64px;border:1px solid var(--line);border-radius:16px;background:oklch(97% .01 245);color:var(--ink);font-size:1.5rem;font-weight:620}
+.pin-key-aux{font-size:.95rem;color:var(--muted)}
+.service-facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 16px;margin:0;padding:14px 16px;border:1px solid var(--line);border-radius:14px}
+.service-facts dt{color:var(--muted);font-size:.85rem}
+.service-facts dd{margin:0;font-weight:620;overflow-wrap:anywhere}
+.service-actions{display:flex;flex-direction:column;gap:10px}
+.service-actions .danger{border-color:oklch(55% .19 28);color:oklch(48% .19 28)}
+.service-foot{margin:0;color:var(--muted);font-size:.78rem;line-height:1.45}
