@@ -199,7 +199,7 @@ class FakeCard:
         sink.write(self.files[path])
         return len(self.files[path])
 
-    def upload(self, directory, name, source):  # noqa: ANN001
+    def upload(self, directory, name, source, size=None):  # noqa: ANN001
         FakeCard.uploaded[f"{directory}/{name}"] = source.read()
         return f"{directory}/{name}"
 
@@ -296,3 +296,88 @@ def test_download_and_upload_go_through_vps(service):
     done = [m for m in sent if m["type"] == "printers.op" and m["stage"] == "done"]
     assert {m["op"] for m in done} == {"files_download", "files_upload"}
     assert json.dumps(done)  # повідомлення серіалізуються
+
+
+# -- заливка на картку (02.12.2026) -------------------------------------------------------
+
+
+class _DataConn:
+    """З'єднання даних, як у принтера: `unwrap` ламається, `close` — ні."""
+
+    def __init__(self, store: dict, path: str, cut_after: int | None = None) -> None:
+        self.store, self.path, self.cut_after = store, path, cut_after
+        store[path] = b""
+
+    def sendall(self, data: bytes) -> None:
+        if self.cut_after is not None and len(self.store[self.path]) >= self.cut_after:
+            raise OSError("connection reset")
+        self.store[self.path] += data
+
+    def unwrap(self):  # pragma: no cover — викликати не можна
+        raise AssertionError("unwrap ламає FTPS принтера")
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeFtp:
+    def __init__(self, *, lose_reply: bool = False, cut_after: int | None = None, truncate: int | None = None) -> None:
+        self.files: dict[str, bytes] = {}
+        self.lose_reply, self.cut_after, self.truncate = lose_reply, cut_after, truncate
+
+    def voidcmd(self, cmd: str) -> str:
+        return "200 ok"
+
+    def transfercmd(self, cmd: str):
+        return _DataConn(self.files, cmd.split(" ", 1)[1], self.cut_after)
+
+    def voidresp(self) -> str:
+        if self.lose_reply:
+            raise EOFError("no reply")
+        return "226 ok"
+
+    def retrlines(self, cmd: str, callback) -> None:
+        directory = cmd.split(" ", 1)[1].rstrip("/")
+        for path, data in self.files.items():
+            if path.rsplit("/", 1)[0] == directory:
+                size = len(data) if self.truncate is None else self.truncate
+                callback(f"-rw-rw-rw-   1 root  root  {size} Dec 02 18:54 {path.rsplit('/', 1)[1]}")
+
+    def quit(self) -> None:
+        pass
+
+
+def _card_with(ftp: _FakeFtp):
+    from robi.printers.sdcard import SdCard
+
+    card = SdCard("192.168.31.126", "12345678")
+    card._ftp = ftp  # type: ignore[assignment]
+    card.open = lambda: setattr(card, "_ftp", ftp)  # type: ignore[method-assign]
+    return card
+
+
+def test_upload_never_unwraps_and_checks_size():
+    data = b"x" * 200_000
+    ftp = _FakeFtp()
+    assert _card_with(ftp).upload("/cache", "5CM.3mf", io.BytesIO(data), len(data)) == "/cache/5CM.3mf"
+    assert ftp.files["/cache/5CM.3mf"] == data
+
+
+def test_upload_lost_final_reply_still_ok_when_file_is_whole():
+    data = b"y" * 70_000
+    ftp = _FakeFtp(lose_reply=True)
+    assert _card_with(ftp).upload("/cache", "a.gcode", io.BytesIO(data), len(data)) == "/cache/a.gcode"
+
+
+def test_upload_short_file_on_card_is_an_error():
+    data = b"z" * 70_000
+    with pytest.raises(SdError) as exc:
+        _card_with(_FakeFtp(truncate=1000)).upload("/cache", "a.3mf", io.BytesIO(data), len(data))
+    assert exc.value.code == "write_failed"
+
+
+def test_upload_broken_transfer_is_an_error():
+    data = b"z" * 300_000
+    with pytest.raises(SdError) as exc:
+        _card_with(_FakeFtp(cut_after=65536)).upload("/cache", "a.3mf", io.BytesIO(data), len(data))
+    assert exc.value.code == "write_failed"

@@ -312,7 +312,7 @@ class FilesService:
             size = tmp.tell()
             tmp.seek(0)
             card = self._card(job["printer_id"])
-            target = card.upload(job["dir"], job["name"], _CountingReader(tmp, progress, size))
+            target = card.upload(job["dir"], job["name"], _CountingReader(tmp, progress, size), size)
         _log(f"принтер {job['printer_id']}: залито {target} ({size // 1024} КБ)")
         self._op_result(job, True, path=target, size=size)
 

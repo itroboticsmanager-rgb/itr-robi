@@ -268,15 +268,64 @@ class SdCard:
         except ftplib.error_perm as exc:
             raise SdError("not_found", str(exc)) from exc
 
-    def upload(self, directory: str, name: str, source: BinaryIO) -> str:
+    def upload(self, directory: str, name: str, source: BinaryIO, size: int | None = None) -> str:
+        """Запис файлу на картку.
+
+        Не `storbinary`: той після передачі закриває TLS з'єднання даних (`unwrap`), а
+        сервер FTPS принтера Bambu на це не відповідає як слід — виникала помилка TLS,
+        хоча файл уже лежав на картці цілим (02.12.2026, F-22). Тому з'єднання даних
+        закриваємо без `unwrap`, підсумкову відповідь сервера читаємо м'яко, а «готово»
+        вирішує розмір файлу на картці.
+        """
         directory = safe_path(directory, directory=True)
         name = safe_name(name)
         target = f"{directory.rstrip('/')}/{name}"
+        ftp = self.ftp
+        ftp.voidcmd("TYPE I")
         try:
-            self.ftp.storbinary(f"STOR {target}", source, blocksize=65536)
+            conn = ftp.transfercmd(f"STOR {target}")
         except ftplib.error_perm as exc:
             raise SdError("write_failed", str(exc)) from exc
+        sent = 0
+        try:
+            while True:
+                chunk = source.read(65536)
+                if not chunk:
+                    break
+                conn.sendall(chunk)
+                sent += len(chunk)
+        except (OSError, ssl.SSLError) as exc:
+            self._drop_quietly(conn)
+            self.close()
+            raise SdError("write_failed", f"обрив передачі: {exc}") from exc
+        self._drop_quietly(conn)
+        try:
+            ftp.voidresp()
+        except ftplib.error_perm as exc:
+            raise SdError("write_failed", str(exc)) from exc
+        except (ftplib.Error, EOFError, OSError):
+            # Відповідь загубилась — з'єднання вже ненадійне; розмір перевіримо наново.
+            self.close()
+        expected = sent if size is None else size
+        actual = self._size_on_card(directory, name)
+        if actual is None:
+            raise SdError("write_failed", "файлу немає на картці після запису")
+        if actual != expected:
+            raise SdError("write_failed", f"на картці {actual} Б замість {expected} Б")
         return target
+
+    @staticmethod
+    def _drop_quietly(conn: socket.socket) -> None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def _size_on_card(self, directory: str, name: str) -> int | None:
+        for entry in self.list_dir(directory):
+            if entry.name == name:
+                return entry.size
+        return None
 
 
 # -- мініатюри --------------------------------------------------------------------------
