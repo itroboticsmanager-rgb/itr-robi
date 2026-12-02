@@ -9,7 +9,10 @@
 - `printers-out`    — звіт `printers.status` у ws-server: на зміну (не частіше
   ніж раз на `STATUS_MIN_INTERVAL_S`) і серцебиття раз на `STATUS_HEARTBEAT_S`;
 - `printers-events` — події друку в CRM (HTTP), з повтором до успіху;
-- `printers-camera` — кадри камери, лише поки сторінку CRM хтось дивиться.
+- `printers-camera` — кадри камери, лише поки сторінку CRM хтось дивиться;
+- `printers-discovery` — принтер мовчить на записаній адресі: шукає його в
+  мережі за серійником (`discovery.py`), підключається туди й повідомляє CRM
+  нову адресу (`/api/device/printers/host`). Роутер школи роздає адреси за DHCP.
 
 Стан наживо йде ЛИШЕ через ws-server і лише коли зв'язок із ним є: інакше
 черга CRM-клієнта заповнилась би звітами й кадрами, і підтвердження команд
@@ -19,6 +22,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import io
 import ipaddress
 import json
@@ -32,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import bambu
+from . import discovery
 from .camera import Frame, grab_frame
 from .files import FILE_ACTIONS, FileTarget, FilesService
 from .sdcard import SdError, print_command
@@ -48,6 +53,13 @@ CAMERA_MAX_JPEG = 200_000
 CONFIG_FILE = "printers.json"
 EVENTS_MAX = 200
 MAX_PRINTERS = 16
+#: Помилки «на цій адресі нікого / не той пристрій» — привід шукати принтер деінде.
+#: `auth` сюди не входить: код доступу пошук не виправить.
+NETWORK_ERRORS = frozenset({"timeout", "unreachable", "refused", "tls"})
+#: Скільки невдач поспіль, перш ніж шукати (одна — це й перезавантаження принтера).
+DISCOVERY_AFTER_FAILURES = 3
+#: Не частіше за раз на стільки: прохід — це ~254 TCP-з'єднання в мережі школи.
+DISCOVERY_GAP_S = 180.0
 
 
 def _log(line: str) -> None:
@@ -118,6 +130,8 @@ class PrinterRuntime:
     outgoing: "queue.Queue[str | bytes]" = field(default_factory=lambda: queue.Queue(maxsize=16))
     #: Чий друк з картки зараз запускали — щоб відповідь принтера дійшла в CRM.
     print_request: str = ""
+    #: Невдалих спроб підключитися поспіль (для пошуку за серійником).
+    failures: int = 0
     stop: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -150,9 +164,20 @@ class PrintersManager:
         token: Callable[[], str] = lambda: "",
         files_base: str = "",
         files: FilesService | None = None,
+        host_url: str = "",
+        discover: Callable[[list[str], list[str]], dict[str, str]] | None = None,
+        local_ips: Callable[[], list[str]] = discovery.local_ipv4s,
     ) -> None:
         self._config_url = config_url
         self._events_url = events_url
+        self._host_url = host_url
+        self._discover = discover or (lambda serials, seeds: discovery.discover(serials, seeds))
+        self._local_ips = local_ips
+        #: Серійник → адреса, де стійка сама знайшла принтер. Сильніша за адресу з
+        #: CRM, доки CRM її не підхопить (або доки принтер знову не переїде).
+        self._found_hosts: dict[str, str] = {}
+        self._discover_wake = threading.Event()
+        self._last_discovery = 0.0
         self._secret = secret
         self._send = send
         self._link_connected = link_connected
@@ -191,6 +216,7 @@ class PrintersManager:
             ("printers-out", self._status_forever),
             ("printers-events", self._events_forever),
             ("printers-camera", self._camera_forever),
+            ("printers-discovery", self._discovery_forever),
         ):
             thread = threading.Thread(target=self._guard(target, name), name=name, daemon=True)
             thread.start()
@@ -201,6 +227,7 @@ class PrintersManager:
         self._stop.set()
         self.files.stop()
         self._config_wake.set()
+        self._discover_wake.set()
         self._changed.set()
         with self._printers_lock:
             runtimes = list(self._printers.values())
@@ -366,7 +393,7 @@ class PrintersManager:
             _log(f"кеш списку не записано: {type(exc).__name__}")
 
     def _apply_config(self, config: list[PrinterConfig]) -> None:
-        wanted = {p.id: p for p in config}
+        wanted = {p.id: self._with_found_host(p) for p in config}
         with self._printers_lock:
             for printer_id in list(self._printers):
                 runtime = self._printers[printer_id]
@@ -377,17 +404,32 @@ class PrintersManager:
             for printer_id, printer in wanted.items():
                 if printer_id in self._printers:
                     continue
-                runtime = PrinterRuntime(config=printer)
-                runtime.tracker.restore(self._load_tracker(printer_id))
-                thread = threading.Thread(
-                    target=self._guard(lambda r=runtime: self._printer_forever(r), f"printer-{printer_id}"),
-                    name=f"printer-{printer_id}",
-                    daemon=True,
-                )
-                runtime.thread = thread
-                self._printers[printer_id] = runtime
-                thread.start()
+                self._start_runtime(printer)
         self._changed.set()
+
+    def _start_runtime(self, printer: PrinterConfig) -> None:
+        """Під `_printers_lock`."""
+        runtime = PrinterRuntime(config=printer)
+        runtime.tracker.restore(self._load_tracker(printer.id))
+        thread = threading.Thread(
+            target=self._guard(lambda r=runtime: self._printer_forever(r), f"printer-{printer.id}"),
+            name=f"printer-{printer.id}",
+            daemon=True,
+        )
+        runtime.thread = thread
+        self._printers[printer.id] = runtime
+        thread.start()
+
+    def _with_found_host(self, printer: PrinterConfig) -> PrinterConfig:
+        """Адреса, де стійка сама знайшла принтер, — замість застарілої з CRM."""
+        found = self._found_hosts.get(printer.serial)
+        if not found:
+            return printer
+        if found == printer.host:
+            # CRM уже знає нову адресу — далі просто довіряємо їй.
+            self._found_hosts.pop(printer.serial, None)
+            return printer
+        return dataclasses.replace(printer, host=found)
 
     # -- з'єднання з принтером ----------------------------------------------------
 
@@ -407,8 +449,9 @@ class PrintersManager:
                 with runtime.lock:
                     runtime.online = True
                     runtime.link_error = ""
+                    runtime.failures = 0
                 self._changed.set()
-                _log(f"{printer.name}: підключено")
+                _log(f"{printer.name}: підключено ({printer.host})")
                 delay = 2.0
                 while not runtime.stop.is_set() and not self._stop.is_set():
                     self._flush_commands(runtime, connection, seq)
@@ -423,8 +466,13 @@ class PrintersManager:
                     was_online = runtime.online
                     runtime.online = False
                     runtime.link_error = exc.code
+                    runtime.failures += 1
+                    lost = exc.code in NETWORK_ERRORS and runtime.failures >= DISCOVERY_AFTER_FAILURES
                 if was_online:
                     _log(f"{printer.name}: зв'язок втрачено ({exc.code})")
+                if lost:
+                    # Можливо, роутер видав принтеру іншу адресу — пошукати за серійником.
+                    self._discover_wake.set()
                 self._changed.set()
             finally:
                 connection.close()
@@ -577,6 +625,88 @@ class PrintersManager:
             return "retry" if exc.code >= 500 or exc.code == 429 else f"http_{exc.code}"
         except (urllib.error.URLError, TimeoutError, OSError):
             return "retry"
+
+    # -- пошук принтера за серійником ----------------------------------------------
+
+    def _discovery_forever(self) -> None:
+        while not self._stop.is_set():
+            self._discover_wake.wait(60.0)
+            self._discover_wake.clear()
+            if self._stop.is_set():
+                return
+            gap = DISCOVERY_GAP_S - (time.monotonic() - self._last_discovery)
+            if gap > 0:
+                self._stop.wait(gap)
+                if self._stop.is_set():
+                    return
+            self.discover_now()
+
+    def discover_now(self) -> dict[str, str]:
+        """Один прохід: знайти мовчазні принтери й перепідключити на нові адреси."""
+        with self._printers_lock:
+            runtimes = list(self._printers.values())
+        lost: list[PrinterConfig] = []
+        for runtime in runtimes:
+            with runtime.lock:
+                if (not runtime.online and runtime.link_error in NETWORK_ERRORS
+                        and runtime.failures >= DISCOVERY_AFTER_FAILURES):
+                    lost.append(runtime.config)
+        if not lost:
+            return {}
+        self._last_discovery = time.monotonic()
+        seeds = [p.host for p in lost] + [r.config.host for r in runtimes] + list(self._local_ips())
+        _log(f"шукаю в мережі: {', '.join(p.name for p in lost)}")
+        try:
+            found = self._discover([p.serial for p in lost], seeds)
+        except Exception as exc:  # noqa: BLE001 — пошук не має валити модуль
+            _log(f"пошук не вдався: {type(exc).__name__}")
+            return {}
+        moved: dict[str, str] = {}
+        for printer in lost:
+            host = found.get(printer.serial, "")
+            if not host or host == printer.host or not is_private_ipv4(host):
+                continue
+            moved[printer.serial] = host
+            self._relocate(printer, host)
+        if not moved:
+            _log("пошук: на інших адресах їх немає")
+        return moved
+
+    def _relocate(self, printer: PrinterConfig, host: str) -> None:
+        self._found_hosts[printer.serial] = host
+        with self._printers_lock:
+            runtime = self._printers.get(printer.id)
+            if runtime is None or runtime.config.serial != printer.serial:
+                return
+            runtime.stop.set()
+            del self._printers[printer.id]
+            self._start_runtime(dataclasses.replace(runtime.config, host=host))
+        self._changed.set()
+        _log(f"{printer.name}: знайдено на {host} (було {printer.host})")
+        outcome = self._post_host(printer.id, printer.serial, host)
+        if outcome != "ok":
+            # Не страшно: стійка вже ходить на нову адресу, а CRM дізнається пізніше —
+            # адреса з CRM підміняється знайденою в `_apply_config`.
+            _log(f"{printer.name}: нову адресу в CRM не записано ({outcome})")
+
+    def _post_host(self, printer_id: int, serial: str, host: str) -> str:
+        secret = self._secret()
+        if not self._host_url or not secret:
+            return "not_configured"
+        request = urllib.request.Request(
+            self._host_url,
+            data=json.dumps({"printer_id": printer_id, "serial": serial, "host": host}).encode("utf-8"),
+            method="POST",
+            headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                response.read(512)
+            return "ok"
+        except urllib.error.HTTPError as exc:
+            return f"http_{exc.code}"
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return f"net_{type(exc).__name__}"
 
     # -- камера --------------------------------------------------------------------
 

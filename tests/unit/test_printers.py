@@ -18,6 +18,7 @@ from robi.events import Command, CommandKind, CommandStatus
 from robi.integration.crm import CrmClient
 from robi.printers import bambu
 from robi.printers.camera import auth_packet, jpeg_size
+from robi.printers.discovery import candidate_hosts, cert_common_name, discover
 from robi.printers.manager import PrinterConfig, PrintersManager, is_private_ipv4, parse_config
 from robi.printers.mqtt import (
     Message,
@@ -363,6 +364,7 @@ class FakeConnection:
     instances: list["FakeConnection"] = []
     reports: list[dict] = []
     fail_with: str | None = None
+    dead_hosts: set[str] = set()
 
     def __init__(self, host, port, username, password, client_id, **_):
         self.host, self.password = host, password
@@ -374,6 +376,8 @@ class FakeConnection:
     def connect(self):
         if FakeConnection.fail_with:
             raise MqttError(FakeConnection.fail_with)
+        if self.host in FakeConnection.dead_hosts:
+            raise MqttError("timeout")
 
     def subscribe(self, topic):
         self.subscribed.append(topic)
@@ -472,6 +476,96 @@ def test_manager_reports_auth_failure(tmp_path):
         assert m.command({"printer_id": 1, "action": "light_on"}) == (False, "printer_offline")
         snapshot = m._printers[1].snapshot()
         assert snapshot["online"] is False and snapshot["link_error"] == "auth"
+    finally:
+        m.stop()
+        FakeConnection.fail_with = None
+
+
+# -- пошук принтера за серійником (роутер видав іншу адресу) ---------------------------
+
+
+def _cn(value: str) -> bytes:
+    data = value.encode()
+    return b"\x31\x10\x30\x0e\x06\x03\x55\x04\x03\x0c" + bytes([len(data)]) + data
+
+
+def test_common_name_is_subject_not_issuer():
+    # Видавець (BBL CA) іде в сертифікаті раніше за суб'єкта — потрібен останній CN.
+    der = b"\x30\x82\x01\x00" + _cn("BBL Device CA N2-V2") + b"\x17\x0d" + b"0" * 13 + _cn("0309DA4B0803595")
+    assert cert_common_name(der) == "0309DA4B0803595"
+    assert cert_common_name(b"no certificate here") == ""
+
+
+def test_candidate_hosts_only_private_slash24_once():
+    hosts = candidate_hosts(["192.168.31.125", "192.168.31.222", "8.8.8.8", "bad", "127.0.0.1"])
+    assert len(hosts) == 254
+    assert hosts[0] == "192.168.31.1" and hosts[-1] == "192.168.31.254"
+
+
+def test_discover_maps_serials_to_hosts_and_ignores_others():
+    seen = {"192.168.31.56": "0309DA4A2101237", "192.168.31.125": "0309DA4B0803595", "192.168.31.1": "XIAOQIANG"}
+    found = discover(["0309DA4B0803595", "0309da4a2101237", "MISSING"], ["192.168.31.10"],
+                     probe_fn=lambda host: seen.get(host, ""), workers=8)
+    assert found == {"0309DA4B0803595": "192.168.31.125", "0309DA4A2101237": "192.168.31.56"}
+    assert discover([], ["192.168.31.10"], probe_fn=lambda h: "X") == {}
+
+
+def test_manager_follows_printer_to_new_address(tmp_path):
+    FakeConnection.instances = []
+    FakeConnection.reports = []
+    FakeConnection.fail_with = None
+    FakeConnection.dead_hosts = {"192.168.31.50"}
+    posted: list[tuple] = []
+    calls: list[tuple] = []
+
+    def fake_discover(serials, seeds):
+        calls.append((list(serials), list(seeds)))
+        return {"SN1": "192.168.31.60"}
+
+    m = PrintersManager(
+        config_url="", events_url="", secret=lambda: "secret-secret-secret", send=lambda _m: None,
+        link_connected=lambda: True, connection_factory=FakeConnection, camera_grab=lambda h, c: None,
+        discover=fake_discover, local_ips=lambda: ["192.168.31.222"],
+    )
+    m._post_host = lambda pid, serial, host: posted.append((pid, serial, host)) or "ok"
+    old = PrinterConfig(1, "F-22", "a1_mini", "192.168.31.50", "SN1", "12345678", True)
+    try:
+        m._apply_config([old])
+        assert wait_for(lambda: m._printers[1].link_error == "timeout")
+        # Невдачі поспіль накопичуються з backoff; тут — одразу поріг.
+        with m._printers[1].lock:
+            m._printers[1].failures = 3
+        assert m.discover_now() == {"SN1": "192.168.31.60"}
+        assert calls[0][0] == ["SN1"] and "192.168.31.222" in calls[0][1]
+        assert posted == [(1, "SN1", "192.168.31.60")]
+        assert m._printers[1].config.host == "192.168.31.60"
+        assert wait_for(lambda: m._printers[1].online)
+
+        # CRM ще віддає стару адресу — стійка лишається на знайденій.
+        m._apply_config([old])
+        assert m._printers[1].config.host == "192.168.31.60"
+        # CRM підхопила нову адресу — пам'ять про знайдену більше не потрібна.
+        m._apply_config([PrinterConfig(1, "F-22", "a1_mini", "192.168.31.60", "SN1", "12345678", True)])
+        assert m._found_hosts == {}
+    finally:
+        m.stop()
+        FakeConnection.dead_hosts = set()
+
+
+def test_manager_does_not_search_on_wrong_access_code(tmp_path):
+    FakeConnection.instances = []
+    FakeConnection.fail_with = "auth"
+    m = PrintersManager(
+        config_url="", events_url="", secret=lambda: "", send=lambda _m: None, link_connected=lambda: True,
+        connection_factory=FakeConnection, camera_grab=lambda h, c: None,
+        discover=lambda s, seeds: pytest.fail("код доступу пошук не виправить"), local_ips=lambda: [],
+    )
+    try:
+        m._apply_config([PrinterConfig(1, "A", "a1", "192.168.31.50", "SN1", "12345678", True)])
+        assert wait_for(lambda: m._printers[1].link_error == "auth")
+        with m._printers[1].lock:
+            m._printers[1].failures = 5
+        assert m.discover_now() == {}
     finally:
         m.stop()
         FakeConnection.fail_with = None

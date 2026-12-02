@@ -230,6 +230,7 @@ class App:
             self.printers = PrintersManager(
                 config_url=config.printers.url,
                 events_url=self._crm_api("/api/device/printers/events"),
+                host_url=self._crm_api("/api/device/printers/host"),
                 secret=crm.read_secret,
                 send=crm.send,
                 link_connected=lambda: crm.status.connected,
