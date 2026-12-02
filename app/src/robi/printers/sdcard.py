@@ -87,6 +87,40 @@ def safe_name(name: object) -> str:
     return name
 
 
+_MODEL_SUFFIXES = (".gcode.3mf", ".3mf", ".gcode")
+
+
+def model_suffix(name: str) -> str:
+    """Розширення моделі разом із «.gcode» нарізаного проєкту; немає — порожньо."""
+    lower = name.lower()
+    for suffix in _MODEL_SUFFIXES:
+        if lower.endswith(suffix):
+            return name[-len(suffix):]
+    return ""
+
+
+def rename_paths(path: object, new_name: object) -> tuple[str, str]:
+    """Звідки й куди перейменувати файл моделі. Дзеркало `renameTarget` у CRM.
+
+    Лише файли моделей (таймлапс тримає мініатюру за ім'ям), лише в межах своєї
+    теки й з тим самим розширенням — інакше «перейменування» стало б переносом
+    чи зміною типу файлу.
+    """
+    source = safe_path(path)
+    old_name = source.rsplit("/", 1)[1]
+    suffix = model_suffix(old_name)
+    if not suffix:
+        raise SdError("not_renamable")
+    name = safe_name(new_name)
+    if model_suffix(name).lower() != suffix.lower() or not name[: -len(suffix)].strip(" ."):
+        raise SdError("bad_name")
+    directory = source.rsplit("/", 1)[0] or "/"
+    target = f"{directory.rstrip('/')}/{name}"
+    if target == source:
+        raise SdError("same_name")
+    return source, target
+
+
 @dataclass(frozen=True, slots=True)
 class Entry:
     name: str
@@ -312,6 +346,23 @@ class SdCard:
             raise SdError("write_failed", "файлу немає на картці після запису")
         if actual != expected:
             raise SdError("write_failed", f"на картці {actual} Б замість {expected} Б")
+        return target
+
+    def rename(self, path: str, new_name: str) -> str:
+        source, target = rename_paths(path, new_name)
+        directory, name = target.rsplit("/", 1)
+        directory = directory or "/"
+        names = {e.name for e in self.list_dir(directory)}
+        if name in names:
+            raise SdError("exists")
+        if source.rsplit("/", 1)[1] not in names:
+            raise SdError("not_found")
+        try:
+            self.ftp.rename(source, target)
+        except ftplib.error_perm as exc:
+            raise SdError("rename_failed", str(exc)) from exc
+        if self._size_on_card(directory, name) is None:
+            raise SdError("rename_failed", "після перейменування файлу немає")
         return target
 
     @staticmethod

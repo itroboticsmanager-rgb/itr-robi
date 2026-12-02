@@ -259,7 +259,9 @@ class PrintersManager:
         if runtime is None:
             return None
         cfg = runtime.config
-        return FileTarget(cfg.id, cfg.host, cfg.access_code, cfg.serial, runtime.online)
+        with runtime.lock:
+            printing = bambu.state_of(runtime.report) in bambu.ACTIVE
+        return FileTarget(cfg.id, cfg.host, cfg.access_code, cfg.serial, runtime.online, printing)
 
     def command(self, payload: dict) -> tuple[bool, str]:
         """`command.printer`: (прийнято, причина відмови)."""

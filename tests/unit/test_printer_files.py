@@ -21,6 +21,7 @@ from robi.printers.sdcard import (
     ZipStreamScanner,
     parse_list_line,
     print_command,
+    rename_paths,
     safe_name,
     safe_path,
     stream_thumbnail,
@@ -172,6 +173,7 @@ def test_files_base_from_ws():
 class FakeCard:
     files = {"/cache/a.3mf": bambu_3mf(), "/cache/b.gcode": b"G1\n" * 10}
     deleted: list[str] = []
+    renamed: list[tuple[str, str]] = []
     uploaded: dict[str, bytes] = {}
     opened = 0
 
@@ -203,6 +205,10 @@ class FakeCard:
         FakeCard.uploaded[f"{directory}/{name}"] = source.read()
         return f"{directory}/{name}"
 
+    def rename(self, path, name):  # noqa: ANN001
+        FakeCard.renamed.append((path, name))
+        return path.rsplit("/", 1)[0] + "/" + name
+
 
 class FakeResponse(io.BytesIO):
     def __enter__(self):
@@ -212,9 +218,13 @@ class FakeResponse(io.BytesIO):
         return False
 
 
+PRINTING = [False]
+
+
 @pytest.fixture
 def service(tmp_path):
-    FakeCard.deleted, FakeCard.uploaded, FakeCard.opened = [], {}, 0
+    PRINTING[0] = False
+    FakeCard.deleted, FakeCard.uploaded, FakeCard.opened, FakeCard.renamed = [], {}, 0, []
     sent: list[dict] = []
     requests: list = []
 
@@ -226,7 +236,7 @@ def service(tmp_path):
         return FakeResponse(b"model bytes for the printer")
 
     svc = FilesService(
-        target=lambda pid: FileTarget(pid, "192.168.31.56", "12345678", "SN1", True) if pid == 3 else None,
+        target=lambda pid: FileTarget(pid, "192.168.31.56", "12345678", "SN1", True, pid == 3 and PRINTING[0]) if pid == 3 else None,
         send=sent.append,
         link_connected=lambda: True,
         token=lambda: "device-token",
@@ -381,3 +391,59 @@ def test_upload_broken_transfer_is_an_error():
     with pytest.raises(SdError) as exc:
         _card_with(_FakeFtp(cut_after=65536)).upload("/cache", "a.3mf", io.BytesIO(data), len(data))
     assert exc.value.code == "write_failed"
+
+
+# -- перейменування (02.12.2026) ------------------------------------------------------------
+
+
+def test_rename_paths_keep_folder_and_extension():
+    assert rename_paths("/cache/5CM.3mf", "Ялинка 5 см.3mf") == ("/cache/5CM.3mf", "/cache/Ялинка 5 см.3mf")
+    assert rename_paths("/cache/a.gcode.3mf", "b.gcode.3mf") == ("/cache/a.gcode.3mf", "/cache/b.gcode.3mf")
+    assert rename_paths("/x.gcode", "y.GCODE") == ("/x.gcode", "/y.GCODE")
+    cases = [
+        ("/cache/a.gcode.3mf", "b.3mf", "bad_name"),  # губиться «.gcode» нарізаного
+        ("/cache/a.3mf", "b.gcode", "bad_name"),
+        ("/cache/a.3mf", ".3mf", "bad_name"),
+        ("/cache/a.3mf", "../b.3mf", "bad_name"),
+        ("/cache/a.3mf", "a.3mf", "same_name"),
+        ("/timelapse/v.mp4", "w.mp4", "not_renamable"),
+        ("/logger/a.3mf", "b.3mf", "bad_path"),
+    ]
+    for path, name, code in cases:
+        with pytest.raises(SdError) as exc:
+            rename_paths(path, name)
+        assert exc.value.code == code, (path, name)
+
+
+def test_rename_through_service_and_busy_printer(service):
+    svc, sent, _ = service
+    assert svc.handle({"action": "files_rename", "printer_id": 3, "request_id": "req-5", "path": "/cache/a.3mf", "name": "x.gcode"}) == (False, "bad_name")
+    assert svc.handle({"action": "files_rename", "printer_id": 3, "request_id": "req-5", "path": "/cache/a.3mf", "name": "Нова.3mf"}) == (True, "")
+    run_all(svc)
+    assert FakeCard.renamed == [("/cache/a.3mf", "Нова.3mf")]
+    done = next(m for m in sent if m["type"] == "printers.op")
+    assert done["stage"] == "done" and done["path"] == "/cache/Нова.3mf" and done["op"] == "files_rename"
+    PRINTING[0] = True
+    assert svc.handle({"action": "files_rename", "printer_id": 3, "request_id": "req-6", "path": "/cache/a.3mf", "name": "Інша.3mf"}) == (False, "printer_busy")
+
+
+def test_card_rename_checks_names_on_card():
+    ftp = _FakeFtp()
+    ftp.files = {"/cache/a.3mf": b"1" * 10, "/cache/b.3mf": b"2" * 10}
+    renames: list[tuple[str, str]] = []
+
+    def rename(src: str, dst: str) -> str:
+        renames.append((src, dst))
+        ftp.files[dst] = ftp.files.pop(src)
+        return "250 ok"
+
+    ftp.rename = rename  # type: ignore[attr-defined]
+    card = _card_with(ftp)
+    with pytest.raises(SdError) as exc:
+        card.rename("/cache/a.3mf", "b.3mf")
+    assert exc.value.code == "exists" and not renames
+    with pytest.raises(SdError) as exc:
+        card.rename("/cache/zzz.3mf", "c.3mf")
+    assert exc.value.code == "not_found"
+    assert card.rename("/cache/a.3mf", "c.3mf") == "/cache/c.3mf"
+    assert renames == [("/cache/a.3mf", "/cache/c.3mf")] and "/cache/c.3mf" in ftp.files

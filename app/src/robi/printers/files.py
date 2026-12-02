@@ -29,9 +29,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .sdcard import SdCard, SdError, safe_name, safe_path, stream_thumbnail, timelapse_thumb_path
+from .sdcard import SdCard, SdError, rename_paths, safe_name, safe_path, stream_thumbnail, timelapse_thumb_path
 
-FILE_ACTIONS = ("files_list", "files_thumb", "files_delete", "files_download", "files_upload")
+FILE_ACTIONS = ("files_list", "files_thumb", "files_delete", "files_download", "files_upload", "files_rename")
 MAX_TRANSFER = 300 * 1024 * 1024
 MAX_THUMB_SEND = 200_000
 THUMB_BATCH = 40
@@ -57,6 +57,8 @@ class FileTarget:
     access_code: str
     serial: str
     online: bool
+    #: Друк іде (або на паузі) — перейменування на картці тоді відхиляється.
+    printing: bool = False
 
 
 class FilesService:
@@ -111,6 +113,9 @@ class FilesService:
             return False, "unknown_printer"
         if not target.online:
             return False, "printer_offline"
+        if action == "files_rename" and target.printing:
+            # Файл друку зараз читається з картки — не чіпаємо жоден, щоб не вгадувати.
+            return False, "printer_busy"
         if not self._files_base and action in ("files_download", "files_upload"):
             return False, "files_not_configured"
         request_id = payload.get("request_id")
@@ -166,6 +171,9 @@ class FilesService:
             if not isinstance(raw, list) or not 1 <= len(raw) <= 500:
                 raise SdError("bad_request")
             return {"paths": [safe_path(p) for p in raw]}
+        if action == "files_rename":
+            source, target = rename_paths(payload.get("path"), payload.get("name"))
+            return {"path": source, "name": target.rsplit("/", 1)[1]}
         if action == "files_download":
             token = payload.get("token")
             if not isinstance(token, str) or not _TOKEN.match(token):
@@ -263,6 +271,12 @@ class FilesService:
                     card = self._card(printer_id)
             _log(f"принтер {printer_id}: видалено {len(deleted)}, не вдалося {len(failed)}")
             self._op_result(job, not failed, deleted=deleted, failed=failed)
+            return
+        if action == "files_rename":
+            card = self._card(printer_id)
+            target = card.rename(job["path"], job["name"])
+            _log(f"принтер {printer_id}: перейменовано {job['path']} → {target}")
+            self._op_result(job, True, path=target, name=job["name"])
             return
         if action == "files_download":
             self._download(job)
