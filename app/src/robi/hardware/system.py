@@ -7,8 +7,9 @@
 причина не стартувати.
 
 Яскравість — через WMI (`WmiMonitorBrightnessMethods`), як і в налаштуваннях
-Windows. Виклик через PowerShell важить пів секунди, тому робиться лише при
-зміні цілі й ніколи в головному циклі.
+Windows, у ОДНОМУ довгоживучому PowerShell (`PowerShellWorker`): окремий
+процес на кожен виклик на планшеті стартує до 15 с. Робиться лише при зміні
+цілі й ніколи в головному циклі.
 
 Будь-яка невдача — `False`, а не виняток: кіоск, що не зміг змінити
 яскравість, лишається кіоском. Причину бачить CRM у звіті пристрою.
@@ -17,8 +18,12 @@ Windows. Виклик через PowerShell важить пів секунди, 
 from __future__ import annotations
 
 import ctypes
+import os
+import queue
 import subprocess
 import sys
+import threading
+import time
 from typing import Protocol
 
 
@@ -58,47 +63,148 @@ class FakeSystemControls:
         return self.ok
 
 
+class PowerShellWorker:
+    """Один довгоживучий процес PowerShell для коротких команд WMI.
+
+    Кожен окремий `powershell.exe` на Surface Go 2 під навантаженням кіоску
+    (Edge, камера, принтери) стартує 8–15 с. 02.12.2026 саме тому яскравість
+    о 14:00 так і лишилась на нулі: `set_brightness(100)` щоразу впирався в
+    тайм-аут, CRM бачила `brightness=failed`, а екран — чорним у години
+    роботи. Тут процес запускається один раз, далі команда триває частки
+    секунди. Помер чи завис — вбиваємо, наступний виклик запускає новий.
+    """
+
+    def __init__(
+        self,
+        argv: list[str] | None = None,
+        *,
+        start_timeout: float = 60.0,
+        timeout: float = 20.0,
+    ) -> None:
+        self._argv = argv or ["powershell", "-NoProfile", "-NonInteractive", "-Command", "-"]
+        self._start_timeout = start_timeout
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._fresh = True
+        self._counter = 0
+
+    def run(self, script: str) -> tuple[bool, str]:
+        """Виконує `script` (один рядок PowerShell). (успіх, текстовий результат)."""
+        with self._lock:
+            try:
+                proc = self._ensure()
+            except (OSError, subprocess.SubprocessError, ValueError):
+                return False, ""
+            self._counter += 1
+            token = f"{os.getpid()}-{self._counter}"
+            line = (
+                f"try {{ $__r = $({script}); [Console]::Out.WriteLine('<<ok {token}>>' + $__r) }} "
+                f"catch {{ [Console]::Out.WriteLine('<<err {token}>>' + $_.Exception.Message) }}\n"
+            )
+            timeout = self._start_timeout if self._fresh else self._timeout
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                self._kill()
+                return False, ""
+            deadline = time.monotonic() + timeout
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self._kill()
+                    return False, ""
+                try:
+                    got = self._lines.get(timeout=left)
+                except queue.Empty:
+                    continue
+                if got is None:  # процес завершився
+                    self._kill()
+                    return False, ""
+                for status in ("ok", "err"):
+                    marker = f"<<{status} {token}>>"
+                    if got.startswith(marker):
+                        self._fresh = False
+                        return status == "ok", got[len(marker):].strip()
+                # Чужий рядок (залишок від команди, що колись перевищила час) — пропускаємо.
+
+    def close(self) -> None:
+        with self._lock:
+            self._kill()
+
+    def _ensure(self) -> "subprocess.Popen[str]":
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        self._kill()
+        self._lines = queue.Queue()
+        self._proc = subprocess.Popen(
+            self._argv,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self._fresh = True
+        threading.Thread(target=self._pump, args=(self._proc, self._lines), name="robi-powershell", daemon=True).start()
+        return self._proc
+
+    @staticmethod
+    def _pump(proc: "subprocess.Popen[str]", lines: "queue.Queue[str | None]") -> None:
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                lines.put(raw.rstrip("\r\n"))
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put(None)
+
+    def _kill(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 class WindowsSystemControls:
     name = "windows"
+
+    def __init__(self, worker: PowerShellWorker | None = None) -> None:
+        self._ps = worker or PowerShellWorker()
 
     def set_brightness(self, percent: int) -> bool:
         level = max(0, min(100, int(percent)))
         # Метод екземпляра, а не класу: виклик на класі WMI відхиляє як
         # «Invalid method Parameter(s)». Типи аргументів — рівно ті, що в схемі.
-        script = (
+        ok, _ = self._ps.run(
             "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop; "
             f"Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness "
             f"-Arguments @{{Timeout=[uint32]0; Brightness=[byte]{level}}} -ErrorAction Stop | Out-Null"
         )
-        try:
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, timeout=15,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        return result.returncode == 0
+        return ok
 
     def get_brightness(self) -> int | None:
         """Поточна яскравість (0–100) або None, якщо WMI не відповів."""
-        script = (
+        ok, out = self._ps.run(
             "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop "
             "| Select-Object -First 1).CurrentBrightness"
         )
-        try:
-            result = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, timeout=15, text=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.SubprocessError):
+        if not ok:
             return None
         try:
-            value = int((result.stdout or "").strip())
+            value = int(out)
         except ValueError:
             return None
-        return value if result.returncode == 0 and 0 <= value <= 100 else None
+        return value if 0 <= value <= 100 else None
 
     def set_volume(self, percent: int) -> bool:
         try:
