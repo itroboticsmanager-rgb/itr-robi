@@ -153,7 +153,7 @@ def test_print_command_3mf_and_gcode():
     cmd = print_command("/cache/Робі.3mf", plate=2, bed_leveling=True, timelapse=False, sequence_id="7")["print"]
     assert cmd["command"] == "project_file"
     assert cmd["param"] == "Metadata/plate_2.gcode"
-    assert cmd["url"] == "ftp:///cache/Робі.3mf"
+    assert cmd["url"] == "file:///sdcard/cache/Робі.3mf"
     assert cmd["use_ams"] is False and cmd["bed_leveling"] is True and cmd["subtask_name"] == "Робі"
     g = print_command("/cache/a.gcode", plate=1, bed_leveling=False, timelapse=False, sequence_id="8")["print"]
     assert g == {"sequence_id": "8", "command": "gcode_file", "param": "/sdcard/cache/a.gcode"}

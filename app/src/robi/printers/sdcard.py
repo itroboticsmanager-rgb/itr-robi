@@ -575,7 +575,9 @@ def print_command(path: str, *, plate: int, bed_leveling: bool, timelapse: bool,
                 "sequence_id": sequence_id,
                 "command": "project_file",
                 "param": f"Metadata/plate_{plate}.gcode",
-                "url": f"ftp://{path}",
+                # Файл на власній картці принтера. `ftp://…` (як для X1 / P1 у відкритих
+                # реалізаціях) A1 mini не відкриває: 0500_C010 на кожен друк з CRM (03.12.2026).
+                "url": f"file:///sdcard{path}",
                 "md5": "",
                 "subtask_name": name.rsplit(".", 1)[0][:100],
                 "project_id": "0",
