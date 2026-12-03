@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import ssl
 import zipfile
 from datetime import datetime
 
@@ -312,22 +313,31 @@ def test_download_and_upload_go_through_vps(service):
 
 
 class _DataConn:
-    """З'єднання даних, як у принтера: `unwrap` ламається, `close` — ні."""
+    """З'єднання даних, як у принтера: на `unwrap` відповідає помилкою TLS."""
+
+    opened: list["_DataConn"] = []
 
     def __init__(self, store: dict, path: str, cut_after: int | None = None) -> None:
         self.store, self.path, self.cut_after = store, path, cut_after
+        self.unwrapped = False
+        self.closed = False
         store[path] = b""
+        _DataConn.opened.append(self)
 
     def sendall(self, data: bytes) -> None:
         if self.cut_after is not None and len(self.store[self.path]) >= self.cut_after:
             raise OSError("connection reset")
         self.store[self.path] += data
 
-    def unwrap(self):  # pragma: no cover — викликати не можна
-        raise AssertionError("unwrap ламає FTPS принтера")
+    def settimeout(self, value: float) -> None:
+        pass
+
+    def unwrap(self):
+        self.unwrapped = True
+        raise ssl.SSLError("EOF occurred in violation of protocol")
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
 
 class _FakeFtp:
@@ -366,11 +376,15 @@ def _card_with(ftp: _FakeFtp):
     return card
 
 
-def test_upload_never_unwraps_and_checks_size():
+def test_upload_closes_tls_properly_and_checks_size():
+    """Без close_notify принтер не друкував жодного залитого файлу (03.12.2026)."""
     data = b"x" * 200_000
     ftp = _FakeFtp()
+    _DataConn.opened.clear()
     assert _card_with(ftp).upload("/cache", "5CM.3mf", io.BytesIO(data), len(data)) == "/cache/5CM.3mf"
     assert ftp.files["/cache/5CM.3mf"] == data
+    conn = _DataConn.opened[-1]
+    assert conn.unwrapped and conn.closed
 
 
 def test_upload_lost_final_reply_still_ok_when_file_is_whole():

@@ -305,11 +305,14 @@ class SdCard:
     def upload(self, directory: str, name: str, source: BinaryIO, size: int | None = None) -> str:
         """Запис файлу на картку.
 
-        Не `storbinary`: той після передачі закриває TLS з'єднання даних (`unwrap`), а
-        сервер FTPS принтера Bambu на це не відповідає як слід — виникала помилка TLS,
-        хоча файл уже лежав на картці цілим (02.12.2026, F-22). Тому з'єднання даних
-        закриваємо без `unwrap`, підсумкову відповідь сервера читаємо м'яко, а «готово»
-        вирішує розмір файлу на картці.
+        Як `storbinary`, але без його падіння: після передачі з'єднання даних
+        закриваємо за правилами TLS (`unwrap`, close_notify), а помилку, якою сервер
+        FTPS принтера Bambu на це відповідає, ковтаємо (02.12.2026, F-22).
+
+        ⚠️ Без `unwrap` не можна: 02–03.12.2026 жоден файл, залитий так, не друкувався
+        (0500_C010), хоча розмір на картці збігався, — принтер вважає обірвану TLS-передачу
+        зіпсованою, а мініатюра з початку архіву при цьому читається. Підсумкову відповідь
+        сервера читаємо м'яко, а «готово» вирішує розмір файлу на картці.
         """
         directory = safe_path(directory, directory=True)
         name = safe_name(name)
@@ -332,7 +335,7 @@ class SdCard:
             self._drop_quietly(conn)
             self.close()
             raise SdError("write_failed", f"обрив передачі: {exc}") from exc
-        self._drop_quietly(conn)
+        self._finish_data(conn)
         try:
             ftp.voidresp()
         except ftplib.error_perm as exc:
@@ -364,6 +367,17 @@ class SdCard:
         if self._size_on_card(directory, name) is None:
             raise SdError("rename_failed", "після перейменування файлу немає")
         return target
+
+    @staticmethod
+    def _finish_data(conn: socket.socket) -> None:
+        """Закрити з'єднання даних після УСПІШНОЇ передачі: close_notify, потім close."""
+        try:
+            conn.settimeout(10)
+            conn.unwrap()  # type: ignore[attr-defined]
+        except (OSError, ssl.SSLError, ValueError, AttributeError):
+            pass  # сервер принтера відповідає на close_notify помилкою — файл уже дописано
+        finally:
+            SdCard._drop_quietly(conn)
 
     @staticmethod
     def _drop_quietly(conn: socket.socket) -> None:
