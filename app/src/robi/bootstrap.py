@@ -744,6 +744,7 @@ class App:
             node["media"] = [
                 {"kind": m["kind"], "url": f"{base}/{i}",
                  "poster": f"{base}/{i}/poster" if m["poster"] else ""}
+                | ({"captions": m["captions"]} if m.get("captions") else {})
                 for i, m in enumerate(node["media"])
             ]
             if node["kind"] == "qr":

@@ -170,7 +170,13 @@ video.lightbox-media{height:100%}
 .lightbox-sound svg{width:20px;height:20px}
 .lightbox.is-video .lightbox-progress{display:block}
 .lightbox.is-video .lightbox-sound{display:inline-flex}
-@media(hover:hover){.lightbox button:hover{background:oklch(100% 0 0 / .2)}}
+/* Субтитри (D-073): поверх низу відео, над панеллю; вимкнена кнопка бліда й закреслена. */
+.lightbox.is-video .lightbox-captions[hidden]{display:none}
+.lightbox-captions[aria-pressed=true]{background:#fff;color:oklch(24% .05 255)}
+.lightbox-captions[aria-pressed=false]{opacity:.72;text-decoration:line-through}
+.lightbox-caption{position:absolute;left:50%;bottom:122px;z-index:1;width:max-content;max-width:min(70%,38ch);margin:0;padding:10px 20px;border-radius:14px;background:oklch(12% .02 255 / .82);color:#fff;font-size:1.5rem;font-weight:600;line-height:1.35;text-align:center;text-wrap:balance;white-space:pre-line;transform:translateX(-50%);pointer-events:none}
+.lightbox-caption[hidden]{display:none}
+@media(hover:hover){.lightbox button:not([aria-pressed=true].lightbox-captions):hover{background:oklch(100% 0 0 / .2)}}
 
 @media(min-width:1500px){.content-item{min-height:230px}.thumb-frame{height:92px}}
 @media(max-width:700px){.content-grid{grid-auto-rows:minmax(150px,auto)}.content-item{min-height:150px;padding:18px;gap:14px;border-radius:20px}.tile-badge{width:48px;height:48px;border-radius:15px}.tile-badge svg{width:26px;height:26px}.tile-go{top:14px;right:14px;width:34px;height:34px}.content-item .item-label{font-size:1.05rem}.content-item.has-photo .tile-copy{max-width:100%}.tile-photo{opacity:.35}.hero-badge{width:60px;height:60px;border-radius:18px}.hero-badge svg{width:32px;height:32px}.course-page{grid-template-columns:1fr;gap:24px}.course-visual{position:static}.gallery{height:auto}.gallery-stage{height:58vh}.lightbox-frame{inset:88px 8px 100px}.lightbox-nav{top:auto;bottom:22px;width:56px;height:56px;margin:0}.lightbox-nav.prev{left:12px}.lightbox-nav.next{right:12px}.lightbox-progress{width:80px}.lightbox-close{top:14px;right:14px}}

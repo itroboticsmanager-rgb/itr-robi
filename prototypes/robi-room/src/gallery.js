@@ -22,11 +22,39 @@ export function mediaOf(node) {
   if (local(node?.image)) list.push({ kind: 'image', url: node.image, poster: '' });
   for (const item of Array.isArray(node?.media) ? node.media : []) {
     if ((item?.kind === 'image' || item?.kind === 'video') && local(item.url)) {
-      list.push({ kind: item.kind, url: item.url, poster: local(item.poster) ? item.poster : '' });
+      const entry = { kind: item.kind, url: item.url, poster: local(item.poster) ? item.poster : '' };
+      const cues = item.kind === 'video' ? parseCaptions(item.captions) : [];
+      if (cues.length) entry.cues = cues;
+      list.push(entry);
     }
   }
   return list;
 }
+
+const CUE_TIME = /^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{3})\s+-->\s+(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{3})/;
+const seconds = (h, m, s, ms) => Number(h ?? 0) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
+
+/**
+ * Субтитри з CRM (WebVTT або SRT, D-073) → репліки з часом. Малюємо їх самі, а не
+ * через <track>: вигляд однаковий на будь-якому відео, а розмітка лишається текстом.
+ */
+export function parseCaptions(text) {
+  if (typeof text !== 'string') return [];
+  const cues = [];
+  for (const block of text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').split(/\n{2,}/)) {
+    const lines = block.trim().split('\n');
+    const at = lines.findIndex(line => CUE_TIME.test(line));
+    if (at < 0) continue;
+    const t = lines[at].match(CUE_TIME);
+    const start = seconds(t[1], t[2], t[3], t[4]), end = seconds(t[5], t[6], t[7], t[8]);
+    const body = lines.slice(at + 1).join('\n').replace(/<[^>]*>/g, '').trim();
+    if (body && end > start) cues.push({ start, end, text: body });
+  }
+  return cues.sort((a, b) => a.start - b.start);
+}
+
+/** Репліка, яка звучить у цю мить; тиша — порожній рядок. */
+export const captionAt = (cues, time) => cues?.find(c => time >= c.start && time < c.end)?.text ?? '';
 
 /** «3 відео · 8 фото» — щоб було видно, що всередині є на що подивитися. */
 export function mediaSummary(items) {
@@ -182,20 +210,41 @@ export function createLightbox(host, { onActivity, onClose } = {}) {
   const bar = element('div', 'lightbox-bar');
   const counter = element('span', 'lightbox-counter');
   const sound = element('button', 'lightbox-sound');
+  const captions = element('button', 'lightbox-sound lightbox-captions');
+  const caption = element('p', 'lightbox-caption'); caption.hidden = true;
   const progress = element('span', 'lightbox-progress'), fill = element('span');
   progress.append(fill);
-  bar.append(counter, progress, sound);
-  root.append(frame, prev, next, close, bar);
+  bar.append(counter, progress, captions, sound);
+  root.append(frame, caption, prev, next, close, bar);
   host.append(root);
 
-  let items = [], index = 0, video = null, withSound = true, lastPing = 0, startX = null, swiped = false;
+  let items = [], index = 0, video = null, withSound = true, withCaptions = true, frameId = 0, lastPing = 0, startX = null, swiped = false;
 
   function renderSound() {
     sound.replaceChildren(icon(withSound ? 'volume' : 'mute'), element('span', '', withSound ? 'Зі звуком' : 'Без звуку'));
     sound.setAttribute('aria-pressed', String(withSound));
   }
 
+  function renderCaptions() {
+    captions.replaceChildren(icon('captions'), element('span', '', 'Субтитри'));
+    captions.setAttribute('aria-pressed', String(withCaptions));
+    captions.setAttribute('aria-label', withCaptions ? 'Вимкнути субтитри' : 'Увімкнути субтитри');
+    paintCaption();
+  }
+
+  // Подія timeupdate приходить лише ~4 рази на секунду, і репліка запізнювалася б.
+  function paintCaption() {
+    const text = video && withCaptions ? captionAt(items[index]?.cues, video.currentTime) : '';
+    if (caption.textContent !== text) caption.textContent = text;
+    caption.hidden = !text;
+  }
+  function followCaptions() {
+    cancelAnimationFrame(frameId); paintCaption();
+    if (video && items[index]?.cues) frameId = requestAnimationFrame(followCaptions);
+  }
+
   function stopVideo() {
+    cancelAnimationFrame(frameId); caption.hidden = true; caption.textContent = '';
     if (video) { video.pause(); video.removeAttribute('src'); video.load(); video = null; }
   }
 
@@ -223,6 +272,7 @@ export function createLightbox(host, { onActivity, onClose } = {}) {
       media.addEventListener('play', () => root.classList.remove('is-paused', 'is-ended'));
       media.addEventListener('pause', () => root.classList.add('is-paused'));
       video = media;
+      followCaptions();
       media.play().catch(() => {
         // Без звуку Chromium дозволяє завжди; зі звуком — лише після дотику.
         media.muted = true; withSound = false; renderSound();
@@ -235,6 +285,7 @@ export function createLightbox(host, { onActivity, onClose } = {}) {
       frame.replaceChildren(media);
     }
     fill.style.transform = 'scaleX(0)';
+    captions.hidden = !item.cues;
     root.classList.toggle('is-video', item.kind === 'video');
     root.classList.remove('is-paused', 'is-ended');
     if (!reducedMotion()) {
@@ -253,6 +304,7 @@ export function createLightbox(host, { onActivity, onClose } = {}) {
   prev.addEventListener('click', () => show(index - 1, -1));
   next.addEventListener('click', () => show(index + 1, 1));
   sound.addEventListener('click', () => { withSound = !withSound; if (video) video.muted = !withSound; renderSound(); });
+  captions.addEventListener('click', () => { withCaptions = !withCaptions; renderCaptions(); });
   frame.addEventListener('click', () => {
     if (swiped) { swiped = false; return; }
     if (!video) return;
@@ -269,13 +321,15 @@ export function createLightbox(host, { onActivity, onClose } = {}) {
     else if (e.key === 'ArrowRight' && items.length > 1) show(index + 1, 1);
     else if (e.key === 'ArrowLeft' && items.length > 1) show(index - 1, -1);
   });
-  renderSound();
+  renderSound(); renderCaptions();
 
   return {
     get open() { return !root.hidden; },
     show(list, start = 0) {
       if (!list.length) return;
       items = list; withSound = kioskSettings.video_sound; renderSound();
+      // Вибір субтитрів — лише до закриття: наступна людина починає з увімкнених.
+      withCaptions = true; renderCaptions();
       root.hidden = false; show(start);
       close.focus({ preventScroll: true });
     },

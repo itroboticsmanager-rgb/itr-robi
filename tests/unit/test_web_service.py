@@ -565,7 +565,7 @@ def test_gallery_is_served_by_index_without_exposing_file_names(tmp_path):
         (assets / "kurs-b.mp4").write_bytes(b"video-bytes")
         (assets / "kurs-b.jpg").write_bytes(b"\xff\xd8poster")
         card = replace(app.content.nodes["kurs"], media=(
-            Media("image", "kurs-a.jpg"), Media("video", "kurs-b.mp4", "kurs-b.jpg"),
+            Media("image", "kurs-a.jpg"), Media("video", "kurs-b.mp4", "kurs-b.jpg", "WEBVTT"),
         ))
         nodes = {**app.content.nodes, "kurs": card}
         app.content = type(app.content)(root=app.content.root, nodes=nodes)
@@ -575,7 +575,8 @@ def test_gallery_is_served_by_index_without_exposing_file_names(tmp_path):
         node = next(n for n in app._web_snapshot()["content"]["nodes"] if n["id"] == "kurs")
         assert node["media"] == [
             {"kind": "image", "url": "/media/content/kurs/m/0", "poster": ""},
-            {"kind": "video", "url": "/media/content/kurs/m/1", "poster": "/media/content/kurs/m/1/poster"},
+            {"kind": "video", "url": "/media/content/kurs/m/1", "poster": "/media/content/kurs/m/1/poster",
+             "captions": "WEBVTT"},
         ]
         assert _get(app._web, "/media/content/kurs/m/0") == (200, b"\xff\xd8photo")
         assert _get(app._web, "/media/content/kurs/m/1") == (200, b"video-bytes")

@@ -106,6 +106,7 @@ def snapshot(
                     "accent": node.accent,
                     "media": [
                         {"kind": m.kind, "file": m.file, "poster": m.poster}
+                        | ({"captions": m.captions} if m.captions else {})
                         for m in node.media
                     ],
                 }

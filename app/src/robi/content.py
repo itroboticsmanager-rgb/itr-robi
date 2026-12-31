@@ -50,6 +50,9 @@ KINDS = frozenset({"menu", "card", "qr"})
 #: на диску пристрою.
 MAX_MEDIA = 12
 MEDIA_KINDS = frozenset({"image", "video"})
+#: Субтитри відео (D-073) — текст WebVTT просто в наборі. Дві хвилини мовлення
+#: займають близько 3 КБ, тож межа з запасом, а знімок для вебу не розростається.
+MAX_CAPTIONS = 8000
 
 
 class ContentError(ValueError):
@@ -68,6 +71,8 @@ class Media:
     file: str
     #: Кадр відео, який видно, поки воно вантажиться чи не грає.
     poster: str = ""
+    #: Субтитри відео у WebVTT (D-073). Порожньо — кнопки субтитрів немає.
+    captions: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,7 +313,14 @@ def _media_from(node_id: str, raw: object) -> tuple[Media, ...]:
         poster = str(entry.get("poster", "")).strip()
         if poster and kind != "video":
             raise ContentError(f"{node_id}: постер буває лише у відео")
-        items.append(Media(kind=kind, file=file, poster=poster))
+        captions = entry.get("captions", "")
+        if not isinstance(captions, str):
+            raise ContentError(f"{node_id}: субтитри мають бути текстом")
+        captions = captions.strip()
+        if captions and kind != "video":
+            raise ContentError(f"{node_id}: субтитри бувають лише у відео")
+        _limit(node_id, "captions", captions, MAX_CAPTIONS)
+        items.append(Media(kind=kind, file=file, poster=poster, captions=captions))
     return tuple(items)
 
 

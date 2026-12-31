@@ -179,6 +179,8 @@ class ContentStore:
                 poster = self._fetch(node_id, item["poster"], MAX_IMAGE_BYTES, timeout)
                 if poster:
                     entry["poster"] = poster
+            if item.get("captions"):
+                entry["captions"] = item["captions"]
             media.append(entry)
         return media
 
@@ -253,6 +255,8 @@ def _remote_media(entry: object) -> object:
         converted = {"kind": item.get("kind", ""), "file": item.get("url", "")}
         if item.get("poster_url"):
             converted["poster"] = item["poster_url"]
+        if item.get("captions"):
+            converted["captions"] = item["captions"]
         items.append(converted)
     return items
 

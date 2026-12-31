@@ -216,6 +216,16 @@ def test_gallery_is_cached_next_to_the_tree(tmp_path, web):
     assert not list(tmp_path.glob("*.part"))
 
 
+def test_captions_travel_with_their_video(tmp_path, web):
+    vtt = "WEBVTT\n\n00:00.000 --> 00:02.000\nПривіт!"
+    web[URL] = gallery({"kind": "video", "url": CLIP, "captions": vtt}, {"kind": "image", "url": PHOTO})
+    web[CLIP], web[PHOTO] = b"mp4", b"photo"
+    store = ContentStore(tmp_path)
+
+    assert store.refresh(URL, "secret") == (True, "")
+    assert [m.captions for m in store.load()[1].node("level-10").media] == [vtt, ""]
+
+
 def test_media_that_did_not_arrive_drops_out_alone(tmp_path, web):
     """Без одного відео галерея лишається галереєю, а постер — лише прикраса."""
     web[URL] = gallery({"kind": "video", "url": CLIP, "poster_url": POSTER}, {"kind": "image", "url": PHOTO})

@@ -205,6 +205,9 @@ def test_gallery_keeps_photos_and_videos_in_order():
     ([{"kind": "gif", "file": "a.gif"}], "тип медіа"),
     ([{"kind": "image"}], "без файлу"),
     ([{"kind": "image", "file": "a.jpg", "poster": "b.jpg"}], "постер"),
+    ([{"kind": "image", "file": "a.jpg", "captions": "WEBVTT"}], "субтитри"),
+    ([{"kind": "video", "file": "a.mp4", "captions": ["WEBVTT"]}], "текстом"),
+    ([{"kind": "video", "file": "a.mp4", "captions": "я" * 8001}], "captions"),
     ([{"kind": "image", "file": f"{i}.jpg"} for i in range(13)], "максимум 12"),
 ])
 def test_broken_gallery_is_rejected(media, reason):
